@@ -23,7 +23,7 @@ const GOOGLE_AUTH_TTL_MS = 10 * 60 * 1000; // 10 分鐘逾時
 const pendingGoogleAuthStates = new Map();
 
 // Uber Fetch 
-const UBER_FETCH_S = 2; // 每 2 秒抓取一次 Uber 訂單狀態
+const UBER_FETCH_S = 5; // 每 5 秒抓取一次 Uber 訂單狀態
 
 setInterval(() => {
     const now = Date.now();
@@ -414,7 +414,45 @@ function handleSimOrderHttp(req, res, parsedUrl, urlPath) {
                     order.status = 'CANCELLED';
                     order.statusCode = 'CANCELLED';
                     order.statusLabel = '訂單已取消';
+                    order.etaMinutes = 0;
                     order.paused = true;
+
+                    const cancelPayload = {
+                        success: true,
+                        orderId: order.id,
+                        merchantName: order.merchantName || '',
+                        status: '訂單已取消 (CANCELLED)',
+                        statusCode: 'CANCELLED',
+                        eta: '已取消',
+                        etaMinutes: 0,
+                        trackingUrl: order.trackingUrl || ''
+                    };
+
+                    const targetDashSet = new Set();
+                    if (order.targetDashboard) {
+                        targetDashSet.add(String(order.targetDashboard).trim());
+                    }
+                    for (const [dashKey, roomMap] of activeTrackingSessions.entries()) {
+                        if (roomMap && order.trackingUrl && roomMap.has(order.trackingUrl)) {
+                            targetDashSet.add(dashKey);
+                            stopUberTrackingSession(dashKey, order.trackingUrl, '訂單已取消，已停止該單輪詢');
+                        }
+                    }
+
+                    for (const dashKey of targetDashSet) {
+                        const tvSockets = dashboardRooms.get(dashKey);
+                        if (tvSockets) {
+                            for (const s of tvSockets) {
+                                if (!s.destroyed) {
+                                    sendWs(s, {
+                                        type: 'uber_delivery_status_update',
+                                        data: cancelPayload
+                                    });
+                                }
+                            }
+                        }
+                        broadcastAdminLog(`[Uber 取消] ${order.id} 訂單已取消並推播至 TV`, dashKey);
+                    }
                 } else if (body.status) {
                     const idx = ORDER_STAGES.findIndex((s) => s.status === body.status);
                     if (idx !== -1) {
@@ -722,22 +760,57 @@ function startUberTrackingSession(trackingUrl, targetDash) {
                 ? result.data.etaMinutes
                 : (etaMatch ? parseInt(etaMatch[1], 10) : (statusCode === 'DELIVERED' ? 0 : null));
 
+            const isSimTrackUrl = /\/track\/order_[a-zA-Z0-9_-]+/.test(String(session.trackingUrl || ''));
+            if (isSimTrackUrl && !matchedOrder && statusCode === 'TRACKING') {
+                stopUberTrackingSession(dashId, session.trackingUrl, '找不到對應模擬訂單（已清除或不存在），已停止殭屍輪詢');
+                return;
+            }
+    
+            const isDeliveredNow = (
+                statusCode === 'DELIVERED' ||
+                rawStatus.indexOf('DELIVERED') !== -1 ||
+                etaMinutes === 0
+            );
+
+            const finalStatusCode = isDeliveredNow ? 'DELIVERED' : statusCode;
+            const finalEtaMinutes = isDeliveredNow ? 0 : etaMinutes;
+
+            if (isDeliveredNow && matchedOrder) {
+                const deliveredIdx = ORDER_STAGES.findIndex((s) => s.status === 'DELIVERED');
+                if (deliveredIdx !== -1 && matchedOrder.statusCode !== 'DELIVERED') {
+                    applyStageToOrder(matchedOrder, deliveredIdx);
+                    saveSimOrders();
+                }
+            }
+
+            const finalEtaText = isDeliveredNow
+                ? '已送達'
+                : (result.data.eta || '');
+
+            const finalStatusText = isDeliveredNow
+                ? ((matchedOrder && matchedOrder.statusLabel ? matchedOrder.statusLabel : '餐點已送達') + ' (DELIVERED)')
+                : (result.data.status || '');
+
             const normalizedPayload = Object.assign({}, result.data, {
                 success: true,
                 orderId: matchedOrder ? matchedOrder.id : (result.data.orderId || ''),
                 merchantName: matchedOrder ? matchedOrder.merchantName : (result.data.merchantName || ''),
-                statusCode: statusCode,
-                etaMinutes: etaMinutes,
+                status: finalStatusText,
+                eta: finalEtaText,
+                statusCode: finalStatusCode,
+                etaMinutes: finalEtaMinutes,
                 trackingUrl: session.trackingUrl
             });
 
+            const prevStatusCode = session.latestData && session.latestData.statusCode;
             session.latestData = normalizedPayload;
 
-            console.log(`[Uber 追蹤更新] [${normalizedPayload.orderId || session.trackingUrl}] ETA: ${normalizedPayload.eta} (${etaMinutes}m), 狀態: ${statusCode}`);
-            broadcastAdminLog(`[Uber 追蹤更新] ${normalizedPayload.orderId || ''} ETA: ${normalizedPayload.eta}, 狀態: ${statusCode}`, dashId);
+            console.log(`[Uber 追蹤更新] [${normalizedPayload.orderId || session.trackingUrl}] ETA: ${normalizedPayload.eta} (${finalEtaMinutes}m), 狀態: ${finalStatusCode}`);
+            broadcastAdminLog(`[Uber 追蹤更新] ${normalizedPayload.orderId || ''} ETA: ${normalizedPayload.eta}, 狀態: ${finalStatusCode}`, dashId);
 
+            const shouldSendToTv = !(isDeliveredNow && prevStatusCode === 'DELIVERED');
             const tvSockets = dashboardRooms.get(dashId);
-            if (tvSockets) {
+            if (shouldSendToTv && tvSockets) {
                 for (let s of tvSockets) {
                     if (!s.destroyed) {
                         sendWs(s, {
@@ -748,7 +821,7 @@ function startUberTrackingSession(trackingUrl, targetDash) {
                 }
             }
 
-            if (statusCode === 'DELIVERED' || rawStatus.indexOf('DELIVERED') !== -1 || etaMinutes === 0) {
+            if (isDeliveredNow) {
                 stopUberTrackingSession(dashId, session.trackingUrl, '訂單已送達，已停止該單輪詢');
             }
         } else {
