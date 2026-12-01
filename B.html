@@ -210,6 +210,10 @@
             <section id="tabPage-todo" class="tab-page">
                 <div class="panel">
                     <div class="panel-title">📝 Send Reminders</div>
+                    <div class="field">
+                        <label>Date</label>
+                        <input id="todoDate" type="date">
+                    </div>
                     <div class="field" style="flex:1; display:flex; flex-direction:column; min-height:0;">
                         <label>Reminder content</label>
                         <textarea id="todoText" class="expand-input" placeholder="input the content of this reminder..."></textarea>
@@ -370,6 +374,41 @@
             if (endMinEl) endMinEl.value = String(endDefault.getMinutes()).padStart(2, '0');
         }
 
+        function initPhoneTodoDateDefault() {
+            const todoDateEl = document.getElementById("todoDate");
+            if (!todoDateEl) return;
+            const now = new Date();
+            const y = now.getFullYear();
+            const m = String(now.getMonth() + 1).padStart(2, '0');
+            const d = String(now.getDate()).padStart(2, '0');
+            todoDateEl.value = `${y}-${m}-${d}`;
+        }
+
+        function buildTodoIsoFromDateInput(ymdStr) {
+            const now = new Date();
+            const offsetMin = getPhoneTargetOffsetMinutes();
+            const sign = offsetMin >= 0 ? '+' : '-';
+            const absMin = Math.abs(offsetMin);
+            const offH = String(Math.floor(absMin / 60)).padStart(2, '0');
+            const offM = String(absMin % 60).padStart(2, '0');
+            const tzStr = `${sign}${offH}:${offM}`;
+
+            if (!ymdStr || !/^\d{4}-\d{2}-\d{2}$/.test(ymdStr)) {
+                const y = now.getFullYear();
+                const m = String(now.getMonth() + 1).padStart(2, '0');
+                const d = String(now.getDate()).padStart(2, '0');
+                const hh = String(now.getHours()).padStart(2, '0');
+                const mm = String(now.getMinutes()).padStart(2, '0');
+                const ss = String(now.getSeconds()).padStart(2, '0');
+                return `${y}-${m}-${d}T${hh}:${mm}:${ss}${tzStr}`;
+            }
+
+            const hh = String(now.getHours()).padStart(2, '0');
+            const mm = String(now.getMinutes()).padStart(2, '0');
+            const ss = String(now.getSeconds()).padStart(2, '0');
+            return `${ymdStr}T${hh}:${mm}:${ss}${tzStr}`;
+        }
+
         function syncPhoneEndDateIfNeeded() {
             const startDateEl = document.getElementById("calStartDate");
             const endDateEl = document.getElementById("calEndDate");
@@ -465,6 +504,7 @@
 
         window.addEventListener('DOMContentLoaded', () => {
             initPhoneCalendarDateTimeDefaults();
+            initPhoneTodoDateDefault();
             deviceId = localStorage.getItem('phone_device_id') || "";
             customName = localStorage.getItem('phone_custom_name') || "";
             let savedToken = localStorage.getItem('tv_device_token') || null;
@@ -998,15 +1038,25 @@
         function sendTodo() {
             if (!ws || ws.readyState !== WebSocket.OPEN) { alert("No Connection!!"); return; }
             const todoEl = document.getElementById("todoText");
-            const textVal = todoEl.value.trim();
+            const todoDateEl = document.getElementById("todoDate");
+            const textVal = todoEl ? todoEl.value.trim() : "";
             if (!textVal) { alert("Please input the reminder content！"); return; }
 
+            const isoWithDate = buildTodoIsoFromDateInput(todoDateEl ? todoDateEl.value : "");
             const activeRoom = getActiveTargetRoom();
             ws.send(JSON.stringify({
-                type: "todo", targetDashboard: activeRoom,
-                id: "todo-" + Date.now(), deviceId: deviceId, senderName: customName, text: textVal, completed: false, timestamp: new Date().toISOString()
+                type: "todo",
+                targetDashboard: activeRoom,
+                id: "todo-" + Date.now(),
+                deviceId: deviceId,
+                senderName: customName,
+                text: textVal,
+                completed: false,
+                createdAt: isoWithDate,
+                timestamp: isoWithDate
             }));
-            todoEl.value = "";
+            if (todoEl) todoEl.value = "";
+            initPhoneTodoDateDefault();
         }
 
         function manualReconnect() { initWebSocket(); }
