@@ -23,7 +23,7 @@ const GOOGLE_AUTH_TTL_MS = 10 * 60 * 1000; // 10 分鐘逾時
 const pendingGoogleAuthStates = new Map();
 
 // Uber Fetch 
-const UBER_FETCH_S = 5;
+const UBER_FETCH_S = 2; // 每 2 秒抓取一次 Uber 訂單狀態
 
 setInterval(() => {
     const now = Date.now();
