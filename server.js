@@ -890,19 +890,22 @@ const server = http.createServer((req, res) => {
     if (req.url === '/' || req.url === '') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(`
-          <!DOCTYPE html>
-          <html lang="en">
-          <head><meta charset="UTF-8"><title>家庭生活小助手 - Internal Schedule Sync</title></head>
-          <body style="font-family: sans-serif; max-width: 700px; margin: 40px auto; line-height: 1.6;">
-            <h1>家庭生活小助手</h1>
-            <p>This internal web application connects with Google Calendar and Google Tasks to help team members synchronize and manage schedules efficiently on smart displays.</p>
-            <p>Please initiate Google Account linking from your authorized client device.</p>
-            <hr style="margin-top: 40px;">
-            <footer>
-              <a href="/privacy">Privacy Policy</a> | <a href="/terms">Terms of Service</a>
-            </footer>
-          </body>
-          </html>
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+                <meta charset="UTF-8" name="google-site-verification" content="flsDI0E7OaK78CuE5To__p4DB5PIOSoBavge9ovTlWg" />
+                <title>家庭生活小助手 - Internal Schedule Sync</title>
+            </head>
+            <body style="font-family: sans-serif; max-width: 700px; margin: 40px auto; line-height: 1.6;">
+                <h1>家庭生活小助手</h1>
+                <p>This internal web application connects with Google Calendar and Google Tasks to help team members synchronize and manage schedules efficiently on smart displays.</p>
+                <p>Please initiate Google Account linking from your authorized client device.</p>
+                <hr style="margin-top: 40px;">
+                <footer>
+                <a href="/privacy">Privacy Policy</a> | <a href="/terms">Terms of Service</a>
+                </footer>
+            </body>
+            </html>
         `);
         return;
     }
