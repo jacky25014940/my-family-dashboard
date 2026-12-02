@@ -1,6 +1,6 @@
 console.log("==========================================");
-console.log("   🚀 伺服器已啟動 - 版本: 20261125 10:30  ");
-console.log(" 加入外送訂單機制（貼近真實 Uber 流程） "     );
+console.log("   🚀 伺服器已啟動 - 版本: 20261202 10:45  ");
+console.log(" 加入外送訂單機制 + Google Tasks 支援      ");
 console.log("==========================================");
 
 const http = require('http');
@@ -22,7 +22,7 @@ const GOOGLE_REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI || "https://titan-fa
 const GOOGLE_AUTH_TTL_MS = 10 * 60 * 1000; // 10 分鐘逾時
 const pendingGoogleAuthStates = new Map();
 
-// Uber Fetch 
+// Uber Fetch
 const UBER_FETCH_S = 5; // 每 5 秒抓取一次 Uber 訂單狀態
 
 setInterval(() => {
@@ -57,10 +57,170 @@ function sendJsonResponse(res, statusCode, payload) {
     res.writeHead(statusCode, {
         "Content-Type": "application/json; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type"
+        "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization"
     });
     res.end(JSON.stringify(payload));
+}
+
+function postFormUrlEncoded(hostname, pathName, paramsObj) {
+    return new Promise((resolve, reject) => {
+        const bodyStr = new URLSearchParams(paramsObj).toString();
+        const reqOptions = {
+            hostname: hostname,
+            path: pathName,
+            method: "POST",
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Content-Length": Buffer.byteLength(bodyStr)
+            }
+        };
+
+        const tokenReq = https.request(reqOptions, (tokenRes) => {
+            let raw = "";
+            tokenRes.on("data", (chunk) => { raw += chunk; });
+            tokenRes.on("end", () => {
+                let parsed = null;
+                if (raw) {
+                    try { parsed = JSON.parse(raw); } catch (e) { parsed = raw; }
+                }
+                resolve({ statusCode: tokenRes.statusCode, body: parsed });
+            });
+        });
+
+        tokenReq.on("error", reject);
+        tokenReq.write(bodyStr);
+        tokenReq.end();
+    });
+}
+
+async function refreshGoogleAccessToken(refreshToken) {
+    if (!refreshToken) {
+        return { ok: false, statusCode: 400, message: "缺少 refreshToken" };
+    }
+    if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+        return { ok: false, statusCode: 500, message: "伺服器未設定 Google OAuth 憑證" };
+    }
+
+    const tokenResp = await postFormUrlEncoded("oauth2.googleapis.com", "/token", {
+        client_id: GOOGLE_CLIENT_ID,
+        client_secret: GOOGLE_CLIENT_SECRET,
+        refresh_token: refreshToken,
+        grant_type: "refresh_token"
+    });
+
+    if (tokenResp.statusCode !== 200 || !tokenResp.body || !tokenResp.body.access_token) {
+        return {
+            ok: false,
+            statusCode: tokenResp.statusCode || 400,
+            message: (tokenResp.body && tokenResp.body.error_description) ||
+                     (tokenResp.body && tokenResp.body.error) ||
+                     "刷新 access_token 失敗"
+        };
+    }
+
+    return {
+        ok: true,
+        accessToken: tokenResp.body.access_token,
+        expiresIn: tokenResp.body.expires_in || 3600
+    };
+}
+
+function googleApiRequest(method, pathName, accessToken, jsonBody = null) {
+    return new Promise((resolve, reject) => {
+        const bodyStr = jsonBody ? JSON.stringify(jsonBody) : null;
+        const headers = {
+            "Authorization": "Bearer " + accessToken,
+            "Accept": "application/json"
+        };
+        if (bodyStr !== null) {
+            headers["Content-Type"] = "application/json; charset=utf-8";
+            headers["Content-Length"] = Buffer.byteLength(bodyStr);
+        }
+
+        const reqOptions = {
+            hostname: "tasks.googleapis.com",
+            path: pathName,
+            method: method,
+            headers: headers
+        };
+
+        const apiReq = https.request(reqOptions, (apiRes) => {
+            let raw = "";
+            apiRes.on("data", (chunk) => { raw += chunk; });
+            apiRes.on("end", () => {
+                let parsed = null;
+                if (raw) {
+                    try { parsed = JSON.parse(raw); } catch (e) { parsed = raw; }
+                }
+                resolve({ statusCode: apiRes.statusCode || 500, body: parsed });
+            });
+        });
+
+        apiReq.on("error", reject);
+        if (bodyStr !== null) {
+            apiReq.write(bodyStr);
+        }
+        apiReq.end();
+    });
+}
+
+async function callGoogleTasksWithAutoRefresh(method, pathName, initialAccessToken, refreshToken, jsonBody = null) {
+    let token = (initialAccessToken || "").trim();
+
+    if (!token && refreshToken) {
+        const refreshed = await refreshGoogleAccessToken(refreshToken);
+        if (!refreshed.ok) {
+            return { ok: false, statusCode: refreshed.statusCode || 401, error: refreshed.message };
+        }
+        token = refreshed.accessToken;
+    }
+
+    if (!token) {
+        return { ok: false, statusCode: 401, error: "缺少 accessToken 或 refreshToken" };
+    }
+
+    let resp = await googleApiRequest(method, pathName, token, jsonBody);
+
+    if (resp.statusCode === 401 && refreshToken) {
+        const refreshed = await refreshGoogleAccessToken(refreshToken);
+        if (refreshed.ok) {
+            token = refreshed.accessToken;
+            resp = await googleApiRequest(method, pathName, token, jsonBody);
+        }
+    }
+
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        const errMsg = (resp.body && resp.body.error && resp.body.error.message) ||
+                       (typeof resp.body === "string" ? resp.body : "Google Tasks API 請求失敗");
+        return { ok: false, statusCode: resp.statusCode, error: errMsg, raw: resp.body };
+    }
+
+    return { ok: true, statusCode: resp.statusCode, data: resp.body, accessToken: token };
+}
+
+function extractGoogleAuthFromReq(req, parsedUrl, body = null) {
+    const authHeader = req.headers.authorization || req.headers.Authorization || "";
+    let accessToken = "";
+    if (typeof authHeader === "string" && authHeader.toLowerCase().startsWith("bearer ")) {
+        accessToken = authHeader.slice(7).trim();
+    }
+    if (!accessToken && parsedUrl && parsedUrl.searchParams.get("accessToken")) {
+        accessToken = String(parsedUrl.searchParams.get("accessToken")).trim();
+    }
+    if (!accessToken && body && body.accessToken) {
+        accessToken = String(body.accessToken).trim();
+    }
+
+    let refreshToken = "";
+    if (parsedUrl && parsedUrl.searchParams.get("refreshToken")) {
+        refreshToken = String(parsedUrl.searchParams.get("refreshToken")).trim();
+    }
+    if (!refreshToken && body && body.refreshToken) {
+        refreshToken = String(body.refreshToken).trim();
+    }
+
+    return { accessToken, refreshToken };
 }
 
 function fetchGoogleUserInfo(accessToken) {
@@ -99,7 +259,6 @@ function fetchGoogleUserInfo(accessToken) {
 const SIM_ORDERS_FILE = path.resolve(__dirname, 'sim_orders.json');
 const simOrders = new Map(); // orderId -> orderObj
 
-// 貼近真實 Uber Eats 的外送階段（statusCode 對應流程階段，etaMinutes 為該階段起算預估分鐘數）
 const ORDER_STAGES = [
     { status: 'ORDER_PLACED', label: '已送出訂單，等待餐廳接單', durationSec: 60, eta: 20, etaDecayMode: 'hold' },
     { status: 'PREPARING', label: '餐廳正在準備您的餐點', durationSec: 360, eta: 19, etaDecayMode: 'slow' },
@@ -129,13 +288,10 @@ function computeRealisticEta(order, nowMs) {
 
     let easedRatio = ratio;
     if (stage.etaDecayMode === 'hold') {
-        // 前 70% 時間維持原 ETA，尾段才微降 1 分鐘
         easedRatio = ratio < 0.7 ? 0 : ((ratio - 0.7) / 0.3) * 0.25;
     } else if (stage.etaDecayMode === 'slow') {
-        // 備餐與前往餐廳階段較平緩
         easedRatio = Math.pow(ratio, 1.45);
     } else {
-        // 送餐途中較明顯下降
         easedRatio = Math.pow(ratio, 0.85);
     }
 
@@ -227,7 +383,6 @@ function createSimOrder(payload, req) {
     return order;
 }
 
-// 自動推進模擬訂單狀態與真實感 ETA（每 2 秒檢查一次）
 setInterval(() => {
     let changed = false;
     const now = Date.now();
@@ -362,13 +517,12 @@ function handleSimOrderHttp(req, res, parsedUrl, urlPath) {
         return true;
     }
 
-    // 2.5 清除舊訂單（已完成 DELIVERED、已取消 CANCELLED）
     if ((req.method === 'DELETE' || req.method === 'POST') && urlPath === '/api/sim-orders/cleanup') {
-        var removedCount = 0;
-        var keptCount = 0;
+        let removedCount = 0;
+        let keptCount = 0;
         simOrders.forEach(function (order, orderId) {
             if (!order) return;
-            var code = String(order.statusCode || order.status || '').toUpperCase();
+            const code = String(order.statusCode || order.status || '').toUpperCase();
             if (code === 'DELIVERED' || code === 'CANCELLED') {
                 simOrders.delete(orderId);
                 removedCount++;
@@ -487,10 +641,251 @@ function handleSimOrderHttp(req, res, parsedUrl, urlPath) {
     return false;
 }
 
+// ==========================================
+// Google Tasks REST API 處理函式
+// ==========================================
+function broadcastGoogleTasksUpdate(dashboardId, actionType, tasklistId, payloadData) {
+    const dashKey = (dashboardId || '').trim();
+    if (!dashKey) return;
+
+    const wsMsg = {
+        type: 'google_tasks_updated',
+        dashboardId: dashKey,
+        action: actionType,
+        tasklistId: tasklistId || '@default',
+        data: payloadData || null,
+        timestamp: new Date().toISOString()
+    };
+
+    const tvSockets = dashboardRooms.get(dashKey);
+    if (tvSockets) {
+        for (const s of tvSockets) {
+            if (!s.destroyed) {
+                sendWs(s, wsMsg);
+            }
+        }
+    }
+
+    for (const phoneSock of activePhoneSockets) {
+        if (!phoneSock.destroyed && phoneSock.boundDashboardId === dashKey) {
+            sendWs(phoneSock, wsMsg);
+        }
+    }
+}
+
+function handleGoogleTasksHttp(req, res, parsedUrl, urlPath) {
+    // 1. 取得 Task Lists: GET /api/google/tasks/lists
+    if (req.method === 'GET' && urlPath === '/api/google/tasks/lists') {
+        (async () => {
+            const { accessToken, refreshToken } = extractGoogleAuthFromReq(req, parsedUrl);
+            const maxResults = parsedUrl.searchParams.get('maxResults') || '50';
+            const apiPath = `/tasks/v1/users/@me/lists?maxResults=${encodeURIComponent(maxResults)}`;
+
+            const result = await callGoogleTasksWithAutoRefresh('GET', apiPath, accessToken, refreshToken);
+            if (!result.ok) {
+                sendJsonResponse(res, result.statusCode || 500, {
+                    success: false,
+                    message: result.error
+                });
+                return;
+            }
+
+            const items = (result.data && Array.isArray(result.data.items)) ? result.data.items : [];
+            sendJsonResponse(res, 200, {
+                success: true,
+                taskLists: items,
+                accessToken: result.accessToken
+            });
+        })();
+        return true;
+    }
+
+    // 2. 取得 Tasks 列表: GET /api/google/tasks
+    if (req.method === 'GET' && urlPath === '/api/google/tasks') {
+        (async () => {
+            const { accessToken, refreshToken } = extractGoogleAuthFromReq(req, parsedUrl);
+            const tasklistId = (parsedUrl.searchParams.get('tasklist') || '@default').trim();
+            const showCompleted = parsedUrl.searchParams.get('showCompleted') === 'true';
+            const showHidden = parsedUrl.searchParams.get('showHidden') === 'true';
+            const maxResults = parsedUrl.searchParams.get('maxResults') || '50';
+
+            const qs = new URLSearchParams({
+                showCompleted: showCompleted ? 'true' : 'false',
+                showHidden: showHidden ? 'true' : 'false',
+                maxResults: String(maxResults)
+            });
+
+            const apiPath = `/tasks/v1/lists/${encodeURIComponent(tasklistId)}/tasks?${qs.toString()}`;
+            const result = await callGoogleTasksWithAutoRefresh('GET', apiPath, accessToken, refreshToken);
+            if (!result.ok) {
+                sendJsonResponse(res, result.statusCode || 500, {
+                    success: false,
+                    message: result.error
+                });
+                return;
+            }
+
+            const tasks = (result.data && Array.isArray(result.data.items)) ? result.data.items : [];
+            sendJsonResponse(res, 200, {
+                success: true,
+                tasklistId: tasklistId,
+                tasks: tasks,
+                accessToken: result.accessToken
+            });
+        })();
+        return true;
+    }
+
+    // 3. 新增 Task: POST /api/google/tasks
+    if (req.method === 'POST' && urlPath === '/api/google/tasks') {
+        (async () => {
+            try {
+                const body = await readJsonBody(req);
+                const { accessToken, refreshToken } = extractGoogleAuthFromReq(req, parsedUrl, body);
+                const tasklistId = (body.tasklistId || parsedUrl.searchParams.get('tasklist') || '@default').trim();
+                const title = body.title ? String(body.title).trim() : '';
+
+                if (!title) {
+                    sendJsonResponse(res, 400, { success: false, message: '缺少待辦標題 title' });
+                    return;
+                }
+
+                const taskPayload = {
+                    title: title,
+                    status: body.status === 'completed' ? 'completed' : 'needsAction'
+                };
+                if (typeof body.notes === 'string') {
+                    taskPayload.notes = body.notes;
+                }
+                if (body.due) {
+                    taskPayload.due = String(body.due);
+                }
+
+                const apiPath = `/tasks/v1/lists/${encodeURIComponent(tasklistId)}/tasks`;
+                const result = await callGoogleTasksWithAutoRefresh('POST', apiPath, accessToken, refreshToken, taskPayload);
+                if (!result.ok) {
+                    sendJsonResponse(res, result.statusCode || 500, {
+                        success: false,
+                        message: result.error
+                    });
+                    return;
+                }
+
+                const dashboardId = body.dashboardId ? String(body.dashboardId).trim() : '';
+                if (dashboardId) {
+                    broadcastGoogleTasksUpdate(dashboardId, 'created', tasklistId, result.data);
+                }
+
+                sendJsonResponse(res, 201, {
+                    success: true,
+                    tasklistId: tasklistId,
+                    task: result.data,
+                    accessToken: result.accessToken
+                });
+            } catch (err) {
+                sendJsonResponse(res, 400, { success: false, message: '無效的 JSON 請求內容' });
+            }
+        })();
+        return true;
+    }
+
+    // 4. 更新或刪除單一 Task: PATCH / DELETE /api/google/tasks/:taskId
+    const taskMatch = urlPath.match(/^\/api\/google\/tasks\/([a-zA-Z0-9_.-]+)$/);
+    if (taskMatch) {
+        const taskId = decodeURIComponent(taskMatch[1]);
+
+        if (req.method === 'PATCH') {
+            (async () => {
+                try {
+                    const body = await readJsonBody(req);
+                    const { accessToken, refreshToken } = extractGoogleAuthFromReq(req, parsedUrl, body);
+                    const tasklistId = (body.tasklistId || parsedUrl.searchParams.get('tasklist') || '@default').trim();
+
+                    const patchPayload = {};
+                    if (typeof body.title === 'string') patchPayload.title = body.title.trim();
+                    if (typeof body.notes === 'string') patchPayload.notes = body.notes;
+                    if (body.due !== undefined) patchPayload.due = body.due ? String(body.due) : null;
+                    if (body.status === 'completed' || body.status === 'needsAction') {
+                        patchPayload.status = body.status;
+                        if (body.status === 'completed') {
+                            patchPayload.completed = new Date().toISOString();
+                        } else {
+                            patchPayload.completed = null;
+                        }
+                    }
+
+                    const apiPath = `/tasks/v1/lists/${encodeURIComponent(tasklistId)}/tasks/${encodeURIComponent(taskId)}`;
+                    const result = await callGoogleTasksWithAutoRefresh('PATCH', apiPath, accessToken, refreshToken, patchPayload);
+                    if (!result.ok) {
+                        sendJsonResponse(res, result.statusCode || 500, {
+                            success: false,
+                            message: result.error
+                        });
+                        return;
+                    }
+
+                    const dashboardId = body.dashboardId ? String(body.dashboardId).trim() : '';
+                    if (dashboardId) {
+                        broadcastGoogleTasksUpdate(dashboardId, 'updated', tasklistId, result.data);
+                    }
+
+                    sendJsonResponse(res, 200, {
+                        success: true,
+                        tasklistId: tasklistId,
+                        task: result.data,
+                        accessToken: result.accessToken
+                    });
+                } catch (err) {
+                    sendJsonResponse(res, 400, { success: false, message: '無效的 JSON 請求內容' });
+                }
+            })();
+            return true;
+        }
+
+        if (req.method === 'DELETE') {
+            (async () => {
+                try {
+                    let body = {};
+                    try { body = await readJsonBody(req); } catch (e) { body = {}; }
+                    const { accessToken, refreshToken } = extractGoogleAuthFromReq(req, parsedUrl, body);
+                    const tasklistId = (body.tasklistId || parsedUrl.searchParams.get('tasklist') || '@default').trim();
+
+                    const apiPath = `/tasks/v1/lists/${encodeURIComponent(tasklistId)}/tasks/${encodeURIComponent(taskId)}`;
+                    const result = await callGoogleTasksWithAutoRefresh('DELETE', apiPath, accessToken, refreshToken);
+                    if (!result.ok) {
+                        sendJsonResponse(res, result.statusCode || 500, {
+                            success: false,
+                            message: result.error
+                        });
+                        return;
+                    }
+
+                    const dashboardId = (body.dashboardId || parsedUrl.searchParams.get('dashboardId') || '').trim();
+                    if (dashboardId) {
+                        broadcastGoogleTasksUpdate(dashboardId, 'deleted', tasklistId, { id: taskId });
+                    }
+
+                    sendJsonResponse(res, 200, {
+                        success: true,
+                        tasklistId: tasklistId,
+                        deletedTaskId: taskId,
+                        accessToken: result.accessToken
+                    });
+                } catch (err) {
+                    sendJsonResponse(res, 500, { success: false, message: '刪除 Google Task 失敗' });
+                }
+            })();
+            return true;
+        }
+    }
+
+    return false;
+}
+
 const server = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
     if (req.url === '/favicon.ico') {
         res.writeHead(204);
@@ -523,36 +918,29 @@ const server = http.createServer((req, res) => {
                     sendJsonResponse(res, 400, { success: false, message: "缺少 refreshToken" });
                     return;
                 }
-                if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
-                    sendJsonResponse(res, 500, { success: false, message: "伺服器未設定 Google OAuth 憑證" });
-                    return;
-                }
 
-                const tokenResp = await postFormUrlEncoded("oauth2.googleapis.com", "/token", {
-                    client_id: GOOGLE_CLIENT_ID,
-                    client_secret: GOOGLE_CLIENT_SECRET,
-                    refresh_token: refreshToken,
-                    grant_type: "refresh_token"
-                });
-
-                if (tokenResp.statusCode !== 200 || !tokenResp.body || !tokenResp.body.access_token) {
-                    sendJsonResponse(res, 400, {
+                const refreshed = await refreshGoogleAccessToken(refreshToken);
+                if (!refreshed.ok) {
+                    sendJsonResponse(res, refreshed.statusCode || 400, {
                         success: false,
-                        message: (tokenResp.body && tokenResp.body.error_description) || "刷新 access_token 失敗"
+                        message: refreshed.message
                     });
                     return;
                 }
 
                 sendJsonResponse(res, 200, {
                     success: true,
-                    accessToken: tokenResp.body.access_token,
-                    expiresIn: tokenResp.body.expires_in || 3600
+                    accessToken: refreshed.accessToken,
+                    expiresIn: refreshed.expiresIn
                 });
             } catch (err) {
                 console.error("[Google OAuth] refresh-token 例外:", err);
                 sendJsonResponse(res, 500, { success: false, message: "刷新 Token 發生網路或系統錯誤" });
             }
         })();
+        return;
+    }
+    if (handleGoogleTasksHttp(req, res, parsedUrl, urlPath)) {
         return;
     }
     if (handleSimOrderHttp(req, res, parsedUrl, urlPath)) {
@@ -678,7 +1066,6 @@ const ICS_CACHE_TTL = 30 * 60 * 1000;
 // ==========================================
 // 統一的外送追蹤工作階段管理（支援同一房號多筆訂單並行追蹤）
 // ==========================================
-// dashId -> Map(trackingUrl -> { timer, trackingUrl, latestData })
 const activeTrackingSessions = new Map();
 
 function stopUberTrackingSession(dashId, trackingUrl = null, reasonText = '已停止追蹤') {
@@ -701,7 +1088,6 @@ function stopUberTrackingSession(dashId, trackingUrl = null, reasonText = '已�
         return;
     }
 
-    // 未指定特定 trackingUrl 時，停止該房號下所有追蹤
     for (const [, session] of roomMap.entries()) {
         if (session && session.timer) {
             clearInterval(session.timer);
@@ -718,7 +1104,6 @@ function startUberTrackingSession(trackingUrl, targetDash) {
     const dashId = (targetDash || 'demo_tv').trim();
     if (!trackingUrl) return;
 
-    // 若同房號已經在追蹤同一條 trackingUrl，先清掉舊 timer 避免重複輪詢
     stopUberTrackingSession(dashId, trackingUrl, '重新啟動同單追蹤');
 
     if (!activeTrackingSessions.has(dashId)) {
@@ -737,7 +1122,6 @@ function startUberTrackingSession(trackingUrl, targetDash) {
     broadcastAdminLog(`[Uber 追蹤] 開始監控訂單進度（並行第 ${roomMap.size} 單）`, dashId);
 
     const executeFetch = async () => {
-        // 若此 session 已被停止或移除，立即中斷
         const currentRoomMap = activeTrackingSessions.get(dashId);
         if (!currentRoomMap || !currentRoomMap.has(session.trackingUrl)) {
             if (session.timer) {
@@ -765,7 +1149,7 @@ function startUberTrackingSession(trackingUrl, targetDash) {
                 stopUberTrackingSession(dashId, session.trackingUrl, '找不到對應模擬訂單（已清除或不存在），已停止殭屍輪詢');
                 return;
             }
-    
+
             const isDeliveredNow = (
                 statusCode === 'DELIVERED' ||
                 rawStatus.indexOf('DELIVERED') !== -1 ||
@@ -1087,37 +1471,6 @@ function fetchAndParseIcs(rawUrl, calendarType, callback) {
     }).on('error', (err) => {
         console.error(`[ICS 下載失敗] 類別: ${calendarType}`, err);
         callback([]);
-    });
-}
-
-function postFormUrlEncoded(hostname, pathName, paramsObj) {
-    return new Promise((resolve, reject) => {
-        const bodyStr = new URLSearchParams(paramsObj).toString();
-        const reqOptions = {
-            hostname: hostname,
-            path: pathName,
-            method: "POST",
-            headers: {
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Content-Length": Buffer.byteLength(bodyStr)
-            }
-        };
-
-        const tokenReq = https.request(reqOptions, (tokenRes) => {
-            let raw = "";
-            tokenRes.on("data", (chunk) => { raw += chunk; });
-            tokenRes.on("end", () => {
-                let parsed = null;
-                if (raw) {
-                    try { parsed = JSON.parse(raw); } catch (e) { parsed = raw; }
-                }
-                resolve({ statusCode: tokenRes.statusCode, body: parsed });
-            });
-        });
-
-        tokenReq.on("error", reject);
-        tokenReq.write(bodyStr);
-        tokenReq.end();
     });
 }
 
@@ -1674,7 +2027,49 @@ server.on('upgrade', (req, socket, head) => {
                 return;
             }
 
-            // Google OAuth 授權網址
+            // 16. 手動觸發 Google Tasks 同步（WebSocket）
+            if (data.type === 'request_google_tasks_sync') {
+                (async () => {
+                    const targetDash = (data.dashboardId || data.targetDashboard || currentDashboardId || 'demo_tv').trim();
+                    const tasklistId = (data.tasklistId || '@default').trim();
+                    const showCompleted = data.showCompleted === true;
+                    const accessToken = data.accessToken ? String(data.accessToken).trim() : '';
+                    const refreshToken = data.refreshToken ? String(data.refreshToken).trim() : '';
+
+                    const qs = new URLSearchParams({
+                        showCompleted: showCompleted ? 'true' : 'false',
+                        showHidden: 'false',
+                        maxResults: String(data.maxResults || 50)
+                    });
+                    const apiPath = `/tasks/v1/lists/${encodeURIComponent(tasklistId)}/tasks?${qs.toString()}`;
+                    const result = await callGoogleTasksWithAutoRefresh('GET', apiPath, accessToken, refreshToken);
+
+                    if (!result.ok) {
+                        sendWs(socket, {
+                            type: 'google_tasks_sync_result',
+                            success: false,
+                            dashboardId: targetDash,
+                            tasklistId: tasklistId,
+                            message: result.error,
+                            tasks: []
+                        });
+                        return;
+                    }
+
+                    const tasks = (result.data && Array.isArray(result.data.items)) ? result.data.items : [];
+                    sendWs(socket, {
+                        type: 'google_tasks_sync_result',
+                        success: true,
+                        dashboardId: targetDash,
+                        tasklistId: tasklistId,
+                        tasks: tasks,
+                        accessToken: result.accessToken
+                    });
+                })();
+                return;
+            }
+
+            // Google OAuth 授權網址（已包含 Google Tasks scope）
             if (data.type === 'request_google_auth_url') {
                 const targetDash = (data.dashboardId || currentDashboardId || 'demo_tv').trim();
                 if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
@@ -1697,7 +2092,7 @@ server.on('upgrade', (req, socket, head) => {
                     client_id: GOOGLE_CLIENT_ID,
                     redirect_uri: GOOGLE_REDIRECT_URI,
                     response_type: "code",
-                    scope: "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
+                    scope: "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
                     access_type: "offline",
                     prompt: "consent",
                     state: state

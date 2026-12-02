@@ -40,6 +40,7 @@
     .flow-step.done .flow-step-badge { background: #16a34a; }
     .flow-step.cancelled-step .flow-step-badge { background: #dc2626; }
     .flow-step-time { color: #334155; font-size: 11px; margin-top: 2px; }
+    .error-box { background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; border-radius: 8px; padding: 12px; margin-top: 12px; word-break: break-all; font-size: 13px; }
   </style>
 </head>
 <body>
@@ -90,6 +91,7 @@
       <button type="button" class="danger" onclick="stopTrackingViaWs()">WS 停止追蹤</button>
     </form>
     <div id="resultBox" class="result-box" style="display:none"></div>
+    <div id="errorBox" class="error-box" style="display:none"></div>
   </div>
 
   <div class="card">
@@ -370,7 +372,12 @@
     }
 
     function cancelOrder(orderId) {
-      updateSimOrder(orderId, { cancel: true });
+      var dashInput = document.getElementById("targetDashboard");
+      var dashVal = dashInput ? dashInput.value.trim() : "";
+      updateSimOrder(orderId, {
+        cancel: true,
+        targetDashboard: dashVal
+      });
     }
 
     function cleanupFinishedOrders() {
@@ -489,53 +496,152 @@
       saveDashboardIdToStorage(this.value);
     };
 
-    document.getElementById("orderForm").onsubmit = function (e) {
-      if (e && e.preventDefault) e.preventDefault();
-      var autoTrackEl = document.getElementById("autoTrack");
-      var startPausedEl = document.getElementById("startPaused");
-      var dashVal = document.getElementById("targetDashboard").value.trim();
-      saveDashboardIdToStorage(dashVal);
+    function showOrderError(msg) {
+    var errBox = document.getElementById("errorBox");
+    var okBox = document.getElementById("resultBox");
+    if (okBox) okBox.style.display = "none";
+    if (errBox) {
+      errBox.style.display = "block";
+      errBox.innerHTML = "<b>發送訂單失敗：</b>" + escapeHtml(msg);
+    }
+  }
 
-      var payload = {
-        merchantName: document.getElementById("merchantName").value,
-        courierName: document.getElementById("courierName").value || "王小明",
-        items: [{ name: document.getElementById("itemName").value || "模擬餐點", qty: 1 }],
-        speedMultiplier: Number(document.getElementById("speedMultiplier").value) || 1,
-        paused: Boolean(startPausedEl && startPausedEl.checked),
-        targetDashboard: dashVal
+  function showOrderSuccess(htmlContent) {
+    var errBox = document.getElementById("errorBox");
+    var okBox = document.getElementById("resultBox");
+    if (errBox) errBox.style.display = "none";
+    if (okBox) {
+      okBox.style.display = "block";
+      okBox.innerHTML = htmlContent;
+    }
+  }
+
+  function checkServerReachable(timeoutMs) {
+    return new Promise(function (resolve) {
+      var done = false;
+      var xhr = new XMLHttpRequest();
+      xhr.open("GET", "/api/sim-orders?_ping=" + Date.now(), true);
+      xhr.timeout = timeoutMs || 3500;
+
+      function finish(ok, reason) {
+        if (done) return;
+        done = true;
+        resolve({ ok: ok, reason: reason || "" });
+      }
+
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState === 4) {
+          if (xhr.status >= 200 && xhr.status < 500) {
+            finish(true, "");
+          } else {
+            finish(false, "伺服器回應異常 (HTTP " + xhr.status + ")");
+          }
+        }
       };
+      xhr.ontimeout = function () {
+        finish(false, "連線逾時，伺服器未回應");
+      };
+      xhr.onerror = function () {
+        finish(false, "無法連線至伺服器，請確認 Server 是否已啟動或網路正常");
+      };
+
+      try {
+        xhr.send();
+      } catch (e) {
+        finish(false, e && e.message ? e.message : "連線請求發生例外");
+      }
+    });
+  }
+
+  document.getElementById("orderForm").onsubmit = function (e) {
+    if (e && e.preventDefault) e.preventDefault();
+    var autoTrackEl = document.getElementById("autoTrack");
+    var startPausedEl = document.getElementById("startPaused");
+    var dashVal = document.getElementById("targetDashboard").value.trim();
+    saveDashboardIdToStorage(dashVal);
+
+    var payload = {
+      merchantName: document.getElementById("merchantName").value,
+      courierName: document.getElementById("courierName").value || "王小明",
+      items: [{ name: document.getElementById("itemName").value || "模擬餐點", qty: 1 }],
+      speedMultiplier: Number(document.getElementById("speedMultiplier").value) || 1,
+      paused: Boolean(startPausedEl && startPausedEl.checked),
+      targetDashboard: dashVal
+    };
+
+    showOrderError("正在確認伺服器連線並發送訂單...");
+
+    checkServerReachable(3500).then(function (pingRes) {
+      if (!pingRes.ok) {
+        showOrderError(pingRes.reason);
+        return;
+      }
 
       var xhr = new XMLHttpRequest();
       xhr.open("POST", "/api/sim-orders", true);
       xhr.setRequestHeader("Content-Type", "application/json");
-      xhr.onreadystatechange = function () {
-        if (xhr.readyState === 4 && xhr.status === 201) {
-          var resJson = JSON.parse(xhr.responseText);
-          if (resJson && resJson.ok) {
-            latestTrackingUrl = resJson.trackingUrl;
-            var safeResUrl = escapeHtml(resJson.trackingUrl);
-            var box = document.getElementById("resultBox");
-            box.style.display = "block";
-            box.innerHTML = '<div><b>下單成功！</b> 訂單編號：' + escapeHtml(resJson.orderId) + (payload.paused ? '（目前為暫停手動模式）' : '') + '</div>' +
-              '<div style="margin:6px 0">Tracking URL：<a href="' + safeResUrl + '" target="_blank">' + safeResUrl + '</a></div>' +
-              '<button type="button" onclick="copyText(\'' + safeResUrl + '\')">複製網址</button>' +
-              '<a href="' + safeResUrl + '" target="_blank">開啟追蹤頁</a>';
+      xhr.timeout = 5000;
 
-            if (autoTrackEl && autoTrackEl.checked && dashVal) {
-              triggerStartTrackingViaWs(resJson.trackingUrl, dashVal);
-            }
-            loadOrderList();
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState === 4) {
+          if (xhr.status !== 201) {
+            showOrderError("伺服器拒絕或處理失敗 (HTTP " + xhr.status + ")");
+            return;
           }
+          var resJson = null;
+          try {
+            resJson = JSON.parse(xhr.responseText);
+          } catch (parseErr) {
+            showOrderError("伺服器回傳資料格式錯誤");
+            return;
+          }
+          if (!resJson || !resJson.ok) {
+            showOrderError((resJson && resJson.error) || "伺服器未確認訂單建立成功");
+            return;
+          }
+
+          latestTrackingUrl = resJson.trackingUrl;
+          var safeResUrl = escapeHtml(resJson.trackingUrl);
+          var wsHint = "";
+          if (autoTrackEl && autoTrackEl.checked && dashVal) {
+            if (!ws || !wsReady || ws.readyState !== WebSocket.OPEN) {
+              wsHint = '<div style="margin-top:6px;color:#b45309">提示：WebSocket 目前尚未連線，追蹤指令已排入重連佇列。</div>';
+            }
+            triggerStartTrackingViaWs(resJson.trackingUrl, dashVal);
+          }
+
+          showOrderSuccess(
+            '<div><b>下單成功！</b> 訂單編號：' + escapeHtml(resJson.orderId) + (payload.paused ? '（目前為暫停手動模式）' : '') + '</div>' +
+            '<div style="margin:6px 0">Tracking URL：<a href="' + safeResUrl + '" target="_blank">' + safeResUrl + '</a></div>' +
+            '<button type="button" onclick="copyText(\'' + safeResUrl + '\')">複製網址</button>' +
+            '<a href="' + safeResUrl + '" target="_blank">開啟追蹤頁</a>' +
+            wsHint
+          );
+          loadOrderList();
         }
       };
-      xhr.send(JSON.stringify(payload));
-      return false;
-    };
 
-    restoreDashboardIdFromStorage();
-    connectWs();
-    loadOrderList();
-    setInterval(loadOrderList, 3000);
+      xhr.ontimeout = function () {
+        showOrderError("發送訂單逾時，請稍後再試");
+      };
+      xhr.onerror = function () {
+        showOrderError("發送訂單時發生網路連線中斷");
+      };
+
+      try {
+        xhr.send(JSON.stringify(payload));
+      } catch (sendErr) {
+        showOrderError(sendErr && sendErr.message ? sendErr.message : "無法送出訂單請求");
+      }
+    });
+
+    return false;
+  };
+
+  restoreDashboardIdFromStorage();
+  connectWs();
+  loadOrderList();
+  setInterval(loadOrderList, 3000);
   </script>
 </body>
 </html>
