@@ -886,6 +886,59 @@ const server = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    // 0. Home Page
+    if (req.url === '/' || req.url === '') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`
+          <!DOCTYPE html>
+          <html lang="en">
+          <head><meta charset="UTF-8"><title>家庭生活小助手 - Internal Schedule Sync</title></head>
+          <body style="font-family: sans-serif; max-width: 700px; margin: 40px auto; line-height: 1.6;">
+            <h1>家庭生活小助手</h1>
+            <p>This internal web application connects with Google Calendar and Google Tasks to help team members synchronize and manage schedules efficiently on smart displays.</p>
+            <p>Please initiate Google Account linking from your authorized client device.</p>
+            <hr style="margin-top: 40px;">
+            <footer>
+              <a href="/privacy">Privacy Policy</a> | <a href="/terms">Terms of Service</a>
+            </footer>
+          </body>
+          </html>
+        `);
+        return;
+    }
+    // 1. Privacy Policy Page
+    if (req.url === '/privacy') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <!DOCTYPE html>
+        <html lang="en">
+        <head><meta charset="UTF-8"><title>Privacy Policy</title></head>
+        <body style="font-family: sans-serif; max-width: 700px; margin: 40px auto; line-height: 1.6;">
+          <h1>Privacy Policy</h1>
+          <p>This application is intended for internal company use only. We use Google OAuth to access your basic profile information (name, email address, and profile picture) solely for user authentication and access control.</p>
+          <p>We do not sell, rent, or share your personal information with any third parties. You may revoke this application's access at any time through your Google Account security settings.</p>
+          <p>Contact Email: jacky.leevis@gmail.com</p>
+        </body>
+        </html>
+      `);
+      return;
+    }
+    // 2. Terms of Service Page
+    if (req.url === '/terms') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <!DOCTYPE html>
+        <html lang="en">
+        <head><meta charset="UTF-8"><title>Terms of Service</title></head>
+        <body style="font-family: sans-serif; max-width: 700px; margin: 40px auto; line-height: 1.6;">
+          <h1>Terms of Service</h1>
+          <p>This system is restricted to authorized internal company personnel only. By accessing or using this application, you agree to comply with company security policies and applicable usage guidelines.</p>
+          <p>This service is provided "as is," and the administrator reserves the right to modify or terminate access at any time.</p>
+        </body>
+        </html>
+      `);
+      return;
+    }
 
     if (req.url === '/favicon.ico') {
         res.writeHead(204);
