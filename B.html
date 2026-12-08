@@ -147,7 +147,7 @@
         <nav class="tab-bar">
             <button id="tabBtn-message" class="tab-btn active" onclick="switchTab('message')">💬 Notes</button>
             <button id="tabBtn-calendar" class="tab-btn" onclick="switchTab('calendar')">📅 Calendars</button>
-            <button id="tabBtn-todo" class="tab-btn" onclick="switchTab('todo')">📝 Reminders</button>
+            <button id="tabBtn-todo" class="tab-btn" onclick="switchTab('todo')">📝 Tasks</button>
             <button id="tabBtn-settings" class="tab-btn" onclick="switchTab('settings')">⚙️ Settings</button>
         </nav>
 
@@ -209,14 +209,22 @@
             <!-- 3. 提醒頁 -->
             <section id="tabPage-todo" class="tab-page">
                 <div class="panel">
-                    <div class="panel-title">📝 Send Reminders</div>
+                    <div class="panel-title">📝 Send Tasks</div>
                     <div class="field">
                         <label>Date</label>
                         <input id="todoDate" type="date">
                     </div>
+                    <div class="field">
+                        <label>Time</label>
+                        <div style="display: flex; gap: 1vw; align-items: center; width: 100%;">
+                            <select id="todoHour" style="flex: 1; text-align: center;"></select>
+                            <span class="time-colon">:</span>
+                            <select id="todoMinute" style="flex: 1; text-align: center;"></select>
+                        </div>
+                    </div>
                     <div class="field" style="flex:1; display:flex; flex-direction:column; min-height:0;">
-                        <label>Reminder content</label>
-                        <textarea id="todoText" class="expand-input" placeholder="input the content of this reminder..."></textarea>
+                        <label>Task content</label>
+                        <textarea id="todoText" class="expand-input" placeholder="input the content of this task..."></textarea>
                     </div>
                     <button onclick="sendTodo()" style="width:100%;">Send</button>
                 </div>
@@ -375,13 +383,25 @@
         }
 
         function initPhoneTodoDateDefault() {
-            const todoDateEl = document.getElementById("todoDate");
-            if (!todoDateEl) return;
+            fillHourMinuteSelect("todoHour", "todoMinute");
+
             const now = new Date();
-            const y = now.getFullYear();
-            const m = String(now.getMonth() + 1).padStart(2, '0');
-            const d = String(now.getDate()).padStart(2, '0');
-            todoDateEl.value = `${y}-${m}-${d}`;
+            const todoDateEl = document.getElementById("todoDate");
+            const todoHourEl = document.getElementById("todoHour");
+            const todoMinEl = document.getElementById("todoMinute");
+
+            if (todoDateEl) {
+                const y = now.getFullYear();
+                const m = String(now.getMonth() + 1).padStart(2, '0');
+                const d = String(now.getDate()).padStart(2, '0');
+                todoDateEl.value = `${y}-${m}-${d}`;
+            }
+            if (todoHourEl) {
+                todoHourEl.value = String(now.getHours()).padStart(2, '0');
+            }
+            if (todoMinEl) {
+                todoMinEl.value = String(now.getMinutes()).padStart(2, '0');
+            }
         }
 
         function buildTodoIsoFromDateInput(ymdStr) {
@@ -1039,10 +1059,24 @@
             if (!ws || ws.readyState !== WebSocket.OPEN) { alert("No Connection!!"); return; }
             const todoEl = document.getElementById("todoText");
             const todoDateEl = document.getElementById("todoDate");
+            const todoHourEl = document.getElementById("todoHour");
+            const todoMinEl = document.getElementById("todoMinute");
             const textVal = todoEl ? todoEl.value.trim() : "";
-            if (!textVal) { alert("Please input the reminder content！"); return; }
+            if (!textVal) { alert("Please input the task content！"); return; }
 
-            const isoWithDate = buildTodoIsoFromDateInput(todoDateEl ? todoDateEl.value : "");
+            const now = new Date();
+            const fallbackYmd = now.getFullYear() + '-' +
+                String(now.getMonth() + 1).padStart(2, '0') + '-' +
+                String(now.getDate()).padStart(2, '0');
+            const ymdStr = (todoDateEl && todoDateEl.value) ? todoDateEl.value : fallbackYmd;
+            const hhStr = (todoHourEl && todoHourEl.value) ? todoHourEl.value : String(now.getHours()).padStart(2, '0');
+            const mmStr = (todoMinEl && todoMinEl.value) ? todoMinEl.value : String(now.getMinutes()).padStart(2, '0');
+            const dueTimeStr = `${hhStr}:${mmStr}`;
+
+            const offsetMin = getPhoneTargetOffsetMinutes();
+            const isoWithDate = buildPhoneIsoWithOffset(ymdStr, hhStr, mmStr, "00", offsetMin);
+            const dueDateTimeStr = `${ymdStr}T${dueTimeStr}:00`;
+
             const activeRoom = getActiveTargetRoom();
             ws.send(JSON.stringify({
                 type: "todo",
@@ -1052,6 +1086,9 @@
                 senderName: customName,
                 text: textVal,
                 completed: false,
+                dueDate: ymdStr,
+                dueTime: dueTimeStr,
+                dueDateTime: dueDateTimeStr,
                 createdAt: isoWithDate,
                 timestamp: isoWithDate
             }));
