@@ -395,7 +395,7 @@
                     type: "register_phone",
                     name: customName,
                     targetDashboard: currentRoomId,
-                    roomNickname: entry.nickname || "",
+                    roomNickName: entry.nickname || "",
                     token: entry.token || null,
                     preferredId: entry.deviceId || null
                 }));
@@ -810,7 +810,7 @@
                         type: "register_phone",
                         name: savedName,
                         targetDashboard: targetRoom,
-                        roomNickname: savedNick,
+                        roomNickName: savedNick,
                         token: savedToken,
                         preferredId: savedDeviceId
                     }));
@@ -846,7 +846,7 @@
                         const nickInput = document.getElementById("tvNicknameInput");
                         const existingEntry = findRegisteredDashboard(currentRoomId);
                         const resolvedNickname = (
-                            (data.roomNickname && String(data.roomNickname).trim()) ||
+                            (data.roomNickName && String(data.roomNickName).trim()) ||
                             (nickInput && nickInput.value.trim()) ||
                             (existingEntry && existingEntry.nickname) ||
                             ""
@@ -1027,7 +1027,7 @@
                     type: "register_phone",
                     name: customName,
                     targetDashboard: newRoomId,
-                    roomNickname: nickname,
+                    roomNickName: nickname,
                     token: null,
                     preferredId: null
                 }));
