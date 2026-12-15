@@ -1239,7 +1239,11 @@
             const ymdStr = (todoDateEl && todoDateEl.value) ? todoDateEl.value : fallbackYmd;
             const hhStr = (todoHourEl && todoHourEl.value) ? todoHourEl.value : String(now.getHours()).padStart(2, '0');
             const mmStr = (todoMinEl && todoMinEl.value) ? todoMinEl.value : String(now.getMinutes()).padStart(2, '0');
-            const createdIso = buildPhoneLocalIso(ymdStr, hhStr, mmStr, "00");
+
+            const dueDateVal = ymdStr;
+            const dueTimeVal = String(hhStr).padStart(2, '0') + ':' + String(mmStr).padStart(2, '0');
+            const dueDateTimeVal = buildPhoneLocalIso(ymdStr, hhStr, mmStr, "00");
+            const sentAtIso = now.toISOString();
 
             const activeRoom = getActiveTargetRoom();
             ws.send(JSON.stringify({
@@ -1250,11 +1254,11 @@
                 senderName: customName,
                 text: textVal,
                 completed: false,
-                dueDate: "",
-                dueTime: "",
-                dueDateTime: "",
-                createdAt: createdIso,
-                timestamp: createdIso
+                dueDate: dueDateVal,
+                dueTime: dueTimeVal,
+                dueDateTime: dueDateTimeVal,
+                createdAt: sentAtIso,
+                timestamp: sentAtIso
             }));
             if (todoEl) todoEl.value = "";
             initPhoneTodoDateDefault();
