@@ -1744,7 +1744,17 @@ server.on('upgrade', (req, socket, head) => {
                     sendWs(socket, { type: 'register_error', message: `註冊失敗：找不到指定的電視 ID [${requestedTv}]` });
                     return;
                 }
-
+                // 若原本已綁定其他 TV 且有 deviceId，先通知舊 TV 該手機已切換/離線
+                if (boundDashboardId && boundDashboardId !== requestedTv && boundDeviceId) {
+                    const oldTvSockets = dashboardRooms.get(boundDashboardId);
+                    if (oldTvSockets) {
+                        for (let oldTvS of oldTvSockets) {
+                            if (!oldTvS.destroyed) {
+                                sendWs(oldTvS, { type: "phone_disconnected", deviceId: boundDeviceId });
+                            }
+                        }
+                    }
+                }
                 currentClientType = 'phone';
                 boundDashboardId = requestedTv;
                 boundDeviceId = data.preferredId || null;
@@ -1761,7 +1771,8 @@ server.on('upgrade', (req, socket, head) => {
                                 sourceSocketId: socket._socketId || (socket._socketId = crypto.randomBytes(8).toString('hex')),
                                 token: data.token,
                                 preferredId: data.preferredId,
-                                name: data.name
+                                name: data.name,
+                                roomNickName: data.roomNickName || ''
                             });
                             socket._targetTvSocket = tvSocket;
                         }
@@ -1785,6 +1796,7 @@ server.on('upgrade', (req, socket, head) => {
                                 name: data.name,
                                 token: data.token,
                                 roomId: data.roomId,
+                                roomNickName: data.roomNickName || '',
                                 iosIcsUrl: data.iosIcsUrl,
                                 googleBound: !!data.googleBound,
                                 googleAccountLabel: data.googleAccountLabel || '',
@@ -2125,7 +2137,7 @@ server.on('upgrade', (req, socket, head) => {
                 return;
             }
 
-            // Google OAuth 授權網址（已包含 Google Tasks scope）
+            // 17. Google OAuth 授權網址（已包含 Google Tasks scope）
             if (data.type === 'request_google_auth_url') {
                 const targetDash = (data.dashboardId || currentDashboardId || 'demo_tv').trim();
                 if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
@@ -2164,6 +2176,7 @@ server.on('upgrade', (req, socket, head) => {
                 return;
             }
 
+            // 18. Ping 測試
             if (data.type === 'ping') {
                 sendWs(socket, { type: 'pong' });
                 return;

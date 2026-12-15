@@ -243,8 +243,20 @@
                             <button id="unregBtn" class="secondary" onclick="unregisterAndDisconnect()" disabled>cancel</button>
                         </div>
                         <div class="field" style="margin-top: 0.4vh;">
-                            <label>Target TV Room (Dashboard ID)</label>
-                            <input id="targetTvInput" placeholder="input the target TV ID (ex: demo_tv)...">
+                            <label>Registered TV Dashboards (Switch)</label>
+                            <select id="registeredTvSelect" onchange="onRegisteredDashboardChange()">
+                                <option value="">-- No registered dashboard --</option>
+                            </select>
+                        </div>
+                        
+                        <div class="field" style="margin-top: 0.4vh;">
+                            <label>New TV Dashboard ID (Register)</label>
+                            <input id="newTargetTvInput" placeholder="input new TV ID (ex: dash-xxx)...">
+                        </div>
+                        
+                        <div class="field" style="margin-top: 0.4vh;">
+                            <label>Dashboard Nickname (Optional)</label>
+                            <input id="tvNicknameInput" placeholder="例如：客廳電視">
                         </div>
                     </div>
 
@@ -293,6 +305,111 @@
         let ws = null;
         let phonePingTimer = null;
         let availableGoogleCalendars = [];
+        const REGISTERED_DASHBOARDS_KEY = 'phone_registered_dashboards';
+        const ACTIVE_ROOM_KEY = 'phone_active_room_id';
+        let registeredDashboards = [];
+        
+        function loadRegisteredDashboards() {
+            try {
+                const arr = JSON.parse(localStorage.getItem(REGISTERED_DASHBOARDS_KEY) || '[]');
+                registeredDashboards = Array.isArray(arr) ? arr : [];
+            } catch (e) {
+                registeredDashboards = [];
+            }
+            return registeredDashboards;
+        }
+
+        function saveRegisteredDashboards() {
+            localStorage.setItem(REGISTERED_DASHBOARDS_KEY, JSON.stringify(registeredDashboards));
+        }
+
+        function findRegisteredDashboard(roomId) {
+            if (!roomId) return null;
+            const key = String(roomId).trim();
+            return registeredDashboards.find(d => d && String(d.roomId).trim() === key) || null;
+        }
+
+        function upsertRegisteredDashboard(item) {
+            if (!item || !item.roomId) return;
+            const idx = registeredDashboards.findIndex(d => d && d.roomId === item.roomId);
+            if (idx !== -1) {
+                registeredDashboards[idx] = Object.assign({}, registeredDashboards[idx], item);
+            } else {
+                registeredDashboards.push(item);
+            }
+            saveRegisteredDashboards();
+        }
+
+        function removeRegisteredDashboard(roomId) {
+            registeredDashboards = registeredDashboards.filter(d => d && d.roomId !== roomId);
+            saveRegisteredDashboards();
+        }
+
+        function renderRegisteredDashboardSelect(selectedRoomId = "") {
+            loadRegisteredDashboards();
+            const sel = document.getElementById("registeredTvSelect");
+            if (!sel) return;
+
+            sel.innerHTML = "";
+            if (registeredDashboards.length === 0) {
+                const opt = document.createElement("option");
+                opt.value = "";
+                opt.textContent = "-- No registered dashboard --";
+                sel.appendChild(opt);
+                return;
+            }
+
+            for (let i = 0; i < registeredDashboards.length; i++) {
+                const d = registeredDashboards[i];
+                const opt = document.createElement("option");
+                opt.value = d.roomId;
+                opt.textContent = d.nickname ? `${d.nickname} (${d.roomId})` : d.roomId;
+                if (d.roomId === selectedRoomId) opt.selected = true;
+                sel.appendChild(opt);
+            }
+            if (selectedRoomId && sel.value !== selectedRoomId) {
+                sel.value = selectedRoomId;
+            }
+        }
+
+        function connectToRegisteredRoom(roomId) {
+            const entry = findRegisteredDashboard(roomId);
+            if (!entry) return;
+
+            currentRoomId = entry.roomId;
+            deviceId = entry.deviceId || "";
+            if (entry.token) localStorage.setItem('tv_device_token', entry.token);
+            if (entry.deviceId) localStorage.setItem('phone_device_id', entry.deviceId);
+            localStorage.setItem(ACTIVE_ROOM_KEY, currentRoomId);
+
+            const nickInput = document.getElementById("tvNicknameInput");
+            if (nickInput) nickInput.value = entry.nickname || "";
+
+            updateTvRoomInfo(currentRoomId);
+            updateGoogleBindStatus(!!entry.googleBound, entry.googleAccountLabel || "");
+            setIcsUiState(!!deviceId, entry.iosIcsUrl || "");
+            renderPhoneCalendarTargetOptions(entry.googleCalendars || []);
+
+            if (ws && ws.readyState === WebSocket.OPEN && customName) {
+                ws.send(JSON.stringify({
+                    type: "register_phone",
+                    name: customName,
+                    targetDashboard: currentRoomId,
+                    roomNickname: entry.nickname || "",
+                    token: entry.token || null,
+                    preferredId: entry.deviceId || null
+                }));
+            } else {
+                initWebSocket();
+            }
+        }
+
+        function onRegisteredDashboardChange() {
+            const sel = document.getElementById("registeredTvSelect");
+            const picked = sel ? sel.value.trim() : "";
+            if (!picked) return;
+            connectToRegisteredRoom(picked);
+        }
 
         function renderPhoneCalendarTargetOptions(calList) {
             availableGoogleCalendars = Array.isArray(calList) ? calList : [];
@@ -485,37 +602,62 @@
         window.addEventListener('DOMContentLoaded', () => {
             initPhoneCalendarDateTimeDefaults();
             initPhoneTodoDateDefault();
-            deviceId = localStorage.getItem('phone_device_id') || "";
-            customName = localStorage.getItem('phone_custom_name') || "";
-            let savedToken = localStorage.getItem('tv_device_token') || null;
 
-            if (!deviceId || !customName || !savedToken) {
-                localStorage.removeItem('tv_room_id');
-                currentRoomId = "demo_tv";
-            } else {
-                currentRoomId = localStorage.getItem('tv_room_id') || "demo_tv";
-            }
+            loadRegisteredDashboards();
+            customName = localStorage.getItem('phone_custom_name') || "";
+
+            const activeSavedId = localStorage.getItem(ACTIVE_ROOM_KEY) || "";
+            const activeEntry =
+                findRegisteredDashboard(activeSavedId) ||
+                (registeredDashboards.length > 0 ? registeredDashboards[0] : null);
 
             const nameInput = document.getElementById("userNameInput");
+            const nickInput = document.getElementById("tvNicknameInput");
             const regBtn = document.getElementById("regBtn");
             const reconnectBtn = document.getElementById("reconnectBtn");
             const unregBtn = document.getElementById("unregBtn");
             const titleEl = document.getElementById("deviceTitle");
 
-            if (deviceId && customName && savedToken) {
-                if (nameInput) { nameInput.value = customName; nameInput.disabled = true; }
-                const targetTvInput = document.getElementById("targetTvInput");
-                if (targetTvInput) {
-                    targetTvInput.value = currentRoomId;
-                    targetTvInput.disabled = true;
+            if (customName && activeEntry) {
+                currentRoomId = activeEntry.roomId;
+                deviceId = activeEntry.deviceId || "";
+                const entryToken = activeEntry.token || localStorage.getItem('tv_device_token') || "";
+
+                localStorage.setItem(ACTIVE_ROOM_KEY, currentRoomId);
+                if (deviceId) localStorage.setItem('phone_device_id', deviceId);
+                if (entryToken) localStorage.setItem('tv_device_token', entryToken);
+                if (activeEntry.iosIcsUrl) {
+                    localStorage.setItem('phone_ios_ics_url', activeEntry.iosIcsUrl);
+                } else {
+                    localStorage.removeItem('phone_ios_ics_url');
                 }
-                if (regBtn) regBtn.disabled = true;
+
+                if (nameInput) {
+                    nameInput.value = customName;
+                    nameInput.disabled = true;
+                }
+                if (nickInput) {
+                    nickInput.value = activeEntry.nickname || "";
+                }
+
+                renderRegisteredDashboardSelect(currentRoomId);
+                updateTvRoomInfo(currentRoomId);
+                updateGoogleBindStatus(!!activeEntry.googleBound, activeEntry.googleAccountLabel || "");
+                setIcsUiState(!!deviceId, activeEntry.iosIcsUrl || "");
+                renderPhoneCalendarTargetOptions(activeEntry.googleCalendars || []);
+
+                if (regBtn) regBtn.disabled = false; // 保留可註冊「新 Dashboard ID」的能力
                 if (reconnectBtn) reconnectBtn.disabled = false;
                 if (unregBtn) unregBtn.disabled = false;
-                if (titleEl) titleEl.textContent = `📱 模擬手機APP: ${customName} (${deviceId})`;
+
+                if (titleEl) {
+                    titleEl.textContent = deviceId
+                        ? `📱 模擬手機APP: ${customName} (${deviceId})`
+                        : `📱 模擬手機APP: ${customName}`;
+                }
                 document.title = `${customName} Console`;
-                updateTvRoomInfo(currentRoomId);
             } else {
+                renderRegisteredDashboardSelect("");
                 resetToUnregisteredState();
             }
 
@@ -617,7 +759,22 @@
 
         function updateTvRoomInfo(roomId = "demo_tv") {
             const tvRoomDisplay = document.getElementById("tvRoomDisplay");
-            if (tvRoomDisplay) tvRoomDisplay.textContent = `Target TV RoomId：${roomId}`;
+            if (!tvRoomDisplay) return;
+
+            if (!roomId || roomId === "NA") {
+                tvRoomDisplay.textContent = "Target TV RoomId：NA";
+                return;
+            }
+
+            const entry = findRegisteredDashboard(roomId);
+            const nickInput = document.getElementById("tvNicknameInput");
+            const nick = (entry && entry.nickname ? entry.nickname : (nickInput ? nickInput.value : "")).trim();
+
+            if (nick) {
+                tvRoomDisplay.textContent = `電視名稱: ${nick}`;
+            } else {
+                tvRoomDisplay.textContent = `Target TV RoomId：${roomId}`;
+            }
         }
 
         function initWebSocket() {
@@ -639,18 +796,21 @@
             ws.onopen = () => {
                 updateSubStatus('ws', true);
                 startPhonePing();
-                const targetTvInput = document.getElementById("targetTvInput");
-                const inputTvId = targetTvInput ? targetTvInput.value.trim() : "";
-                const targetRoom = inputTvId || localStorage.getItem('tv_room_id') || "demo_tv";
+
+                loadRegisteredDashboards();
+                const targetRoom = currentRoomId || localStorage.getItem(ACTIVE_ROOM_KEY) || "";
+                const entry = findRegisteredDashboard(targetRoom);
                 const savedName = localStorage.getItem('phone_custom_name') || customName;
-                const savedToken = localStorage.getItem('tv_device_token');
-                const savedDeviceId = localStorage.getItem('phone_device_id');
+                const savedToken = (entry && entry.token) || localStorage.getItem('tv_device_token') || null;
+                const savedDeviceId = (entry && entry.deviceId) || localStorage.getItem('phone_device_id') || null;
+                const savedNick = (entry && entry.nickname) || "";
 
                 if (savedName && targetRoom) {
                     ws.send(JSON.stringify({
                         type: "register_phone",
                         name: savedName,
                         targetDashboard: targetRoom,
+                        roomNickname: savedNick,
                         token: savedToken,
                         preferredId: savedDeviceId
                     }));
@@ -671,23 +831,9 @@
                     if (data.type === "registered_success") {
                         deviceId = data.deviceId || deviceId;
                         currentRoomId = data.roomId || currentRoomId || "demo_tv";
-                        localStorage.setItem('tv_room_id', currentRoomId);
-                        updateTvRoomInfo(currentRoomId);
+                        localStorage.setItem(ACTIVE_ROOM_KEY, currentRoomId);
                         if (data.token) localStorage.setItem('tv_device_token', data.token);
-
-                        const iUrl = data.iosIcsUrl || "";
-                        if (iUrl) localStorage.setItem('phone_ios_ics_url', iUrl);
-                        else localStorage.removeItem('phone_ios_ics_url');
-
-                        if (typeof setIcsUiState === "function") {
-                            setIcsUiState(true, iUrl);
-                        }
-
-                        const googleBound = !!(data.googleBound || data.googleConnected || data.googleAccountEmail);
-                        const googleAccountLabel = data.googleAccountLabel || data.googleAccountEmail || "";
-                        if (typeof updateGoogleBindStatus === "function") {
-                            updateGoogleBindStatus(googleBound, googleAccountLabel);
-                        }
+                        if (deviceId) localStorage.setItem('phone_device_id', deviceId);
 
                         const nameInput = document.getElementById("userNameInput");
                         if (nameInput && nameInput.value.trim()) {
@@ -695,15 +841,54 @@
                         } else if (data.name) {
                             customName = data.name;
                         }
-
-                        if (deviceId) localStorage.setItem('phone_device_id', deviceId);
                         if (customName) localStorage.setItem('phone_custom_name', customName);
 
-                        const targetTvInput = document.getElementById("targetTvInput");
-                        if (targetTvInput) {
-                            targetTvInput.value = currentRoomId;
-                            targetTvInput.disabled = true;
+                        const nickInput = document.getElementById("tvNicknameInput");
+                        const existingEntry = findRegisteredDashboard(currentRoomId);
+                        const resolvedNickname = (
+                            (data.roomNickname && String(data.roomNickname).trim()) ||
+                            (nickInput && nickInput.value.trim()) ||
+                            (existingEntry && existingEntry.nickname) ||
+                            ""
+                        ).trim();
+                        if (nickInput) nickInput.value = resolvedNickname;
+
+                        const iUrl = (typeof data.iosIcsUrl === "string")
+                            ? data.iosIcsUrl.trim()
+                            : ((existingEntry && existingEntry.iosIcsUrl) || "");
+                        if (iUrl) localStorage.setItem('phone_ios_ics_url', iUrl);
+                        else localStorage.removeItem('phone_ios_ics_url');
+
+                        const googleBound = !!(data.googleBound || data.googleConnected || data.googleAccountEmail);
+                        const googleAccountLabel = data.googleAccountLabel || data.googleAccountEmail || "";
+                        const googleCalendars = Array.isArray(data.googleCalendars)
+                            ? data.googleCalendars
+                            : ((existingEntry && existingEntry.googleCalendars) || []);
+
+                        upsertRegisteredDashboard({
+                            roomId: currentRoomId,
+                            nickname: resolvedNickname,
+                            deviceId: deviceId,
+                            token: data.token || (existingEntry && existingEntry.token) || "",
+                            iosIcsUrl: iUrl,
+                            googleBound: googleBound,
+                            googleAccountLabel: googleAccountLabel,
+                            googleCalendars: googleCalendars
+                        });
+
+                        renderRegisteredDashboardSelect(currentRoomId);
+                        updateTvRoomInfo(currentRoomId);
+
+                        if (typeof setIcsUiState === "function") {
+                            setIcsUiState(true, iUrl);
                         }
+                        if (typeof updateGoogleBindStatus === "function") {
+                            updateGoogleBindStatus(googleBound, googleAccountLabel);
+                        }
+                        renderPhoneCalendarTargetOptions(googleCalendars);
+
+                        const newTvInput = document.getElementById("newTargetTvInput");
+                        if (newTvInput) newTvInput.value = "";
 
                         const logEl = document.getElementById("log");
                         if (logEl) logEl.textContent = `Success to connect (room: ${currentRoomId}) (slot: ${deviceId})`;
@@ -715,16 +900,14 @@
                         const regBtn = document.getElementById("regBtn");
                         const reconnectBtn = document.getElementById("reconnectBtn");
                         const unregBtn = document.getElementById("unregBtn");
-                        if (regBtn) regBtn.disabled = true;
+                        if (regBtn) regBtn.disabled = false; // 允許之後再輸入新的 Dashboard ID 註冊
                         if (reconnectBtn) reconnectBtn.disabled = false;
                         if (unregBtn) unregBtn.disabled = false;
 
                         if (ws && ws.readyState === WebSocket.OPEN && deviceId) {
                             ws.send(JSON.stringify({ type: "phone_name_sync", deviceId: deviceId, name: customName }));
                         }
-                        if (Array.isArray(data.googleCalendars)) {
-                            renderPhoneCalendarTargetOptions(data.googleCalendars);
-                        }
+
                         updateStatus("connected");
                         updateSubStatus('ws', true);
                         isRegistering = false;
@@ -783,19 +966,22 @@
                 updateSubStatus('ws', false);
                 updateGoogleBindStatus(false, "");
                 updateStatus("disconnected");
-                updateTvRoomInfo("NA");
-                setIcsUiState(false, "", false);
+                updateTvRoomInfo(currentRoomId || "NA");
+                setIcsUiState(false, "");
 
-                let savedToken = localStorage.getItem('tv_device_token');
-                let hasLocalCredentials = !!(deviceId && savedToken);
+                loadRegisteredDashboards();
+                const savedToken = localStorage.getItem('tv_device_token');
+                const hasSavedRooms = registeredDashboards.length > 0 || !!(deviceId && savedToken);
 
-                if (!hasLocalCredentials) {
+                if (!hasSavedRooms) {
                     resetToUnregisteredState();
                 } else {
                     const logEl = document.getElementById("log");
                     if (logEl) logEl.textContent = "Server disconnected, please check the internet and re-connect again";
                     const reconnectBtn = document.getElementById("reconnectBtn");
                     if (reconnectBtn) reconnectBtn.disabled = false;
+                    const regBtn = document.getElementById("regBtn");
+                    if (regBtn) regBtn.disabled = false;
                 }
             };
 
@@ -811,75 +997,99 @@
         let isRegistering = false;
         function registerAndConnect() {
             if (isRegistering) return;
-            isRegistering = true;
 
             const nameInput = document.getElementById("userNameInput");
-            const targetTvInput = document.getElementById("targetTvInput");
-            customName = nameInput ? nameInput.value.trim() : "";
-            const targetTvId = targetTvInput ? targetTvInput.value.trim() : "demo_tv";
+            const newTvInput = document.getElementById("newTargetTvInput");
+            const nickInput = document.getElementById("tvNicknameInput");
 
-            if (!customName) { alert("Input your name！"); isRegistering = false; return; }
-            if (!targetTvId) { alert("Input the target TV Room Id！"); isRegistering = false; return; }
+            customName = nameInput ? nameInput.value.trim() : customName;
+            const newRoomId = newTvInput ? newTvInput.value.trim() : "";
+            const nickname = nickInput ? nickInput.value.trim() : "";
 
-            localStorage.removeItem('tv_device_token');
-            localStorage.removeItem('phone_device_id');
-            deviceId = "";
+            if (!customName) { alert("Input your name！"); return; }
+            if (!newRoomId) { alert("Input the new TV Room Id！"); return; }
 
-            const sendPacket = () => {
+            // 重複註冊檢查
+            loadRegisteredDashboards();
+            if (findRegisteredDashboard(newRoomId)) {
+                alert(`此 Dashboard (${newRoomId}) 已經註冊過了！請直接從上方「已註冊的 Dashboard」下拉選單切換。`);
+                if (newTvInput) newTvInput.focus();
+                return;
+            }
+
+            isRegistering = true;
+            currentRoomId = newRoomId;
+            localStorage.setItem('phone_custom_name', customName);
+
+            const sendNewPacket = () => {
                 if (!ws || ws.readyState !== WebSocket.OPEN) { isRegistering = false; return; }
                 ws.send(JSON.stringify({
                     type: "register_phone",
                     name: customName,
-                    targetDashboard: targetTvId,
+                    targetDashboard: newRoomId,
+                    roomNickname: nickname,
+                    token: null,
                     preferredId: null
                 }));
 
-                if (nameInput) nameInput.disabled = true;
-                if (targetTvInput) targetTvInput.disabled = true;
-                document.getElementById("regBtn").disabled = true;
-
                 setTimeout(() => {
-                    if (!deviceId && isRegistering) {
-                        alert("connection timeout, please check the internet and retry");
+                    if (isRegistering) {
                         isRegistering = false;
-                        resetToUnregisteredState();
+                        const regBtn = document.getElementById("regBtn");
+                        if (regBtn) regBtn.disabled = false;
+                        alert("connection timeout, please check the internet and retry");
                     }
                 }, 3000);
             };
 
             if (!ws || ws.readyState !== WebSocket.OPEN) {
-                if (ws) { try { ws.close(); } catch(e){} }
-                const wsProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-                let currentHost = window.location.host || "taotaohome.tplinkdns.com:3000";
-
-                try {
-                    ws = new WebSocket(wsProtocol + currentHost);
-                } catch (e) {
-                    alert("Connection Failed!!");
-                    isRegistering = false;
-                    resetToUnregisteredState();
-                    return;
+                initWebSocket();
+                const prevOpen = ws && ws.onopen;
+                if (ws) {
+                    ws.onopen = () => {
+                        if (prevOpen) prevOpen();
+                        sendNewPacket();
+                    };
                 }
-
-                ws.onopen = () => { updateSubStatus('ws', true); sendPacket(); };
-                ws.onclose = () => { updateSubStatus('ws', false); updateStatus("disconnected"); isRegistering = false; };
                 return;
             }
-            sendPacket();
+            sendNewPacket();
         }
 
         function unregisterAndDisconnect() {
-            updateStatus("disconnected");
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "unregister_phone", deviceId: deviceId }));
+            const targetRoomToRemove = getActiveTargetRoom();
+            const entry = findRegisteredDashboard(targetRoomToRemove);
+            const idToUnreg = (entry && entry.deviceId) || deviceId || "";
+
+            if (ws && ws.readyState === WebSocket.OPEN && idToUnreg) {
+                ws.send(JSON.stringify({
+                    type: "unregister_phone",
+                    deviceId: idToUnreg,
+                    targetDashboard: targetRoomToRemove
+                }));
             }
-            resetToUnregisteredState();
+
+            removeRegisteredDashboard(targetRoomToRemove);
+            loadRegisteredDashboards();
+
+            if (registeredDashboards.length > 0) {
+                const nextRoom = registeredDashboards[0];
+                renderRegisteredDashboardSelect(nextRoom.roomId);
+                connectToRegisteredRoom(nextRoom.roomId);
+                const logEl = document.getElementById("log");
+                if (logEl) logEl.textContent = `已解除 [${targetRoomToRemove}]，已切換至 [${nextRoom.roomId}]`;
+            } else {
+                updateStatus("disconnected");
+                resetToUnregisteredState();
+            }
         }
 
         function getActiveTargetRoom() {
-            const targetTvInput = document.getElementById("targetTvInput");
-            const inputVal = targetTvInput ? targetTvInput.value.trim() : "";
-            return inputVal || currentRoomId || "demo_tv";
+            const sel = document.getElementById("registeredTvSelect");
+            const selectedVal = sel ? sel.value.trim() : "";
+            return (currentRoomId && currentRoomId !== "NA")
+                ? currentRoomId
+                : (selectedVal || localStorage.getItem(ACTIVE_ROOM_KEY) || "demo_tv");
         }
 
         function sendMessage() {
