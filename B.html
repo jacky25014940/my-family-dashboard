@@ -211,6 +211,12 @@
                 <div class="panel">
                     <div class="panel-title">📝 Send Tasks</div>
                     <div class="field">
+                        <label>Target Task List</label>
+                        <select id="todoTargetSelect">
+                            <option value="local">🏠 Local Tasks (TV)</option>
+                        </select>
+                    </div>
+                    <div class="field">
                         <label>Date</label>
                         <input id="todoDate" type="date">
                     </div>
@@ -389,6 +395,7 @@
             updateGoogleBindStatus(!!entry.googleBound, entry.googleAccountLabel || "");
             setIcsUiState(!!deviceId, entry.iosIcsUrl || "");
             renderPhoneCalendarTargetOptions(entry.googleCalendars || []);
+            renderPhoneTodoTargetOptions(entry.googleTaskLists || []);
 
             if (ws && ws.readyState === WebSocket.OPEN && customName) {
                 ws.send(JSON.stringify({
@@ -409,6 +416,44 @@
             const picked = sel ? sel.value.trim() : "";
             if (!picked) return;
             connectToRegisteredRoom(picked);
+        }
+
+        let availableGoogleTaskLists = [];
+
+        function renderPhoneTodoTargetOptions(taskList) {
+            availableGoogleTaskLists = Array.isArray(taskList) ? taskList : [];
+            const sel = document.getElementById("todoTargetSelect");
+            if (!sel) return;
+
+            const prevVal = sel.value;
+            sel.innerHTML = "";
+
+            const localOpt = document.createElement("option");
+            localOpt.value = "local";
+            localOpt.textContent = "🏠 Local Tasks (TV)";
+            sel.appendChild(localOpt);
+
+            for (let i = 0; i < availableGoogleTaskLists.length; i++) {
+                const tl = availableGoogleTaskLists[i];
+                const listId = tl && (tl.taskListId || tl.id);
+                if (!listId) continue;
+
+                const listTitle = tl.taskListTitle || tl.title || tl.label || listId;
+                const accLabel = tl.accountLabel || tl.email || "";
+                const displayLabel = tl.label || (accLabel ? `${listTitle} (${accLabel})` : listTitle);
+
+                const opt = document.createElement("option");
+                opt.value = "google::" + (tl.accountKey || "") + "::" + listId;
+                opt.textContent = "📝 Google Tasks: " + displayLabel;
+                opt.dataset.accountKey = tl.accountKey || "";
+                opt.dataset.taskListId = listId;
+                opt.dataset.taskListTitle = listTitle;
+                sel.appendChild(opt);
+            }
+
+            if (prevVal && Array.from(sel.options).some(o => o.value === prevVal)) {
+                sel.value = prevVal;
+            }
         }
 
         function renderPhoneCalendarTargetOptions(calList) {
@@ -645,6 +690,7 @@
                 updateGoogleBindStatus(!!activeEntry.googleBound, activeEntry.googleAccountLabel || "");
                 setIcsUiState(!!deviceId, activeEntry.iosIcsUrl || "");
                 renderPhoneCalendarTargetOptions(activeEntry.googleCalendars || []);
+                renderPhoneTodoTargetOptions(activeEntry.googleTaskLists || []);
 
                 if (regBtn) regBtn.disabled = false; // 保留可註冊「新 Dashboard ID」的能力
                 if (reconnectBtn) reconnectBtn.disabled = false;
@@ -713,14 +759,14 @@
             localStorage.removeItem('phone_ios_ics_url');
 
             const nameInput = document.getElementById("userNameInput");
-            const targetTvInput = document.getElementById("targetTvInput");
+            const newTargetTvInput = document.getElementById("newTargetTvInput");
             const regBtn = document.getElementById("regBtn");
             const reconnectBtn = document.getElementById("reconnectBtn");
             const unregBtn = document.getElementById("unregBtn");
             const titleEl = document.getElementById("deviceTitle");
 
             if (nameInput) { nameInput.value = ""; nameInput.disabled = false; }
-            if (targetTvInput) { targetTvInput.value = ""; targetTvInput.disabled = false; }
+            if (newTargetTvInput) { newTargetTvInput.value = ""; newTargetTvInput.disabled = false; }
             if (regBtn) regBtn.disabled = false;
             if (reconnectBtn) reconnectBtn.disabled = true;
             if (unregBtn) unregBtn.disabled = true;
@@ -732,6 +778,7 @@
             updateTvRoomInfo("NA");
             updateGoogleBindStatus(false, "");
             renderPhoneCalendarTargetOptions([]);
+            renderPhoneTodoTargetOptions([]);
         }
 
         function updateStatus(status) {
@@ -864,6 +911,9 @@
                         const googleCalendars = Array.isArray(data.googleCalendars)
                             ? data.googleCalendars
                             : ((existingEntry && existingEntry.googleCalendars) || []);
+                        const googleTaskLists = Array.isArray(data.googleTaskLists)
+                            ? data.googleTaskLists
+                            : ((existingEntry && existingEntry.googleTaskLists) || []);
 
                         upsertRegisteredDashboard({
                             roomId: currentRoomId,
@@ -873,10 +923,12 @@
                             iosIcsUrl: iUrl,
                             googleBound: googleBound,
                             googleAccountLabel: googleAccountLabel,
-                            googleCalendars: googleCalendars
+                            googleCalendars: googleCalendars,
+                            googleTaskLists: googleTaskLists
                         });
 
                         renderRegisteredDashboardSelect(currentRoomId);
+                        renderPhoneTodoTargetOptions(googleTaskLists);
                         updateTvRoomInfo(currentRoomId);
 
                         if (typeof setIcsUiState === "function") {
@@ -952,6 +1004,15 @@
                         }
                         if (Array.isArray(data.googleCalendars)) {
                             renderPhoneCalendarTargetOptions(data.googleCalendars);
+                        }
+                        if (Array.isArray(data.googleTaskLists)) {
+                            renderPhoneTodoTargetOptions(data.googleTaskLists);
+                            if (currentRoomId) {
+                                upsertRegisteredDashboard({
+                                    roomId: currentRoomId,
+                                    googleTaskLists: data.googleTaskLists
+                                });
+                            }
                         }
                         return;
                     }
@@ -1226,6 +1287,7 @@
         function sendTodo() {
             if (!ws || ws.readyState !== WebSocket.OPEN) { alert("No Connection!!"); return; }
             const todoEl = document.getElementById("todoText");
+            const targetSel = document.getElementById("todoTargetSelect");
             const todoDateEl = document.getElementById("todoDate");
             const todoHourEl = document.getElementById("todoHour");
             const todoMinEl = document.getElementById("todoMinute");
@@ -1237,13 +1299,25 @@
                 String(now.getMonth() + 1).padStart(2, '0') + '-' +
                 String(now.getDate()).padStart(2, '0');
             const ymdStr = (todoDateEl && todoDateEl.value) ? todoDateEl.value : fallbackYmd;
-            const hhStr = (todoHourEl && todoHourEl.value) ? todoHourEl.value : String(now.getHours()).padStart(2, '0');
-            const mmStr = (todoMinEl && todoMinEl.value) ? todoMinEl.value : String(now.getMinutes()).padStart(2, '0');
+            const hhStr = (todoHourEl && todoHourEl.value) ? String(todoHourEl.value).padStart(2, '0') : String(now.getHours()).padStart(2, '0');
+            const mmStr = (todoMinEl && todoMinEl.value) ? String(todoMinEl.value).padStart(2, '0') : String(now.getMinutes()).padStart(2, '0');
 
-            const dueDateVal = ymdStr;
-            const dueTimeVal = String(hhStr).padStart(2, '0') + ':' + String(mmStr).padStart(2, '0');
-            const dueDateTimeVal = buildPhoneLocalIso(ymdStr, hhStr, mmStr, "00");
-            const sentAtIso = now.toISOString();
+            const dueTimeStr = `${hhStr}:${mmStr}`;
+            const dueDateTimeStr = `${ymdStr}T${hhStr}:${mmStr}:00`;
+            const sentNowIso = now.toISOString();
+
+            let targetType = "local";
+            let accountKey = "";
+            let taskListId = "local";
+            let taskListTitle = "";
+
+            if (targetSel && targetSel.value && targetSel.value.startsWith("google::")) {
+                const selectedOpt = targetSel.options[targetSel.selectedIndex];
+                targetType = "google";
+                accountKey = (selectedOpt && selectedOpt.dataset.accountKey) || "";
+                taskListId = (selectedOpt && selectedOpt.dataset.taskListId) || "";
+                taskListTitle = (selectedOpt && selectedOpt.dataset.taskListTitle) || "";
+            }
 
             const activeRoom = getActiveTargetRoom();
             ws.send(JSON.stringify({
@@ -1254,11 +1328,15 @@
                 senderName: customName,
                 text: textVal,
                 completed: false,
-                dueDate: dueDateVal,
-                dueTime: dueTimeVal,
-                dueDateTime: dueDateTimeVal,
-                createdAt: sentAtIso,
-                timestamp: sentAtIso
+                dueDate: ymdStr,
+                dueTime: dueTimeStr,
+                dueDateTime: dueDateTimeStr,
+                targetType: targetType,
+                accountKey: accountKey,
+                taskListId: taskListId,
+                taskListTitle: taskListTitle,
+                createdAt: sentNowIso,
+                timestamp: sentNowIso
             }));
             if (todoEl) todoEl.value = "";
             initPhoneTodoDateDefault();

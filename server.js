@@ -1800,7 +1800,8 @@ server.on('upgrade', (req, socket, head) => {
                                 iosIcsUrl: data.iosIcsUrl,
                                 googleBound: !!data.googleBound,
                                 googleAccountLabel: data.googleAccountLabel || '',
-                                googleCalendars: data.googleCalendars || []
+                                googleCalendars: data.googleCalendars || [],
+                                googleTaskLists: data.googleTaskLists || []
                             });
                         } else {
                             sendWs(phoneSock, { type: 'register_error', message: data.message || '註冊失敗' });
