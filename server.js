@@ -28,7 +28,26 @@ const LINE_CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN || "";
 const DEFAULT_LINE_DASHBOARD = process.env.LINE_DEFAULT_DASHBOARD || "demo_tv";
 const LINE_BINDINGS_FILE = path.resolve(__dirname, 'line_bindings.json');
 const lineBindings = new Map(); // routeKey (groupId/roomId/userId) -> { targetDashboard, updatedAt, boundBy }
+const LINE_NOTE_PREFIXES = ['/note'];
 
+function stripLineNotePrefix(rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return '';
+
+    for (let i = 0; i < LINE_NOTE_PREFIXES.length; i++) {
+        const prefix = LINE_NOTE_PREFIXES[i];
+        if (!prefix) continue;
+
+        // 比對前綴後必須接著空白或字串結尾，避免誤裁像 "/noteabc" 這類詞
+        const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp('^' + escaped + '(?:\\s+|$)', 'i');
+        if (re.test(text)) {
+            return text.replace(re, '').trim();
+        }
+    }
+
+    return text;
+}
 function loadLineBindings() {
     try {
         if (!fs.existsSync(LINE_BINDINGS_FILE)) return;
@@ -1222,9 +1241,9 @@ const server = http.createServer((req, res) => {
                     // 處理文字綁定指令：/bindtv <dashboardId>、/unbindtv、/status
                     if (ev.message && ev.message.type === 'text') {
                         const rawText = noteText;
-                        const bindMatch = rawText.match(/^\/bindtv\s+([A-Za-z0-9_-]+)\s*$/i);
-                        const isUnbind = /^\/unbindtv\s*$/i.test(rawText);
-                        const isStatus = /^\/(status|binding)\s*$/i.test(rawText);
+                        const bindMatch = rawText.match(/^\/tpvbd\s+([A-Za-z0-9_-]+)\s*$/i);
+                        const isUnbind = /^\/tpvubd\s*$/i.test(rawText);
+                        const isStatus = /^\/tpvsts\s*$/i.test(rawText);
 
                         if (bindMatch) {
                             if (!routeKey) {
@@ -1269,13 +1288,19 @@ const server = http.createServer((req, res) => {
                     const targetDash = resolveLineTargetDashboard(src);
                     const senderName = await fetchLineDisplayName(src.userId);
 
+                    const cleanNoteText = (ev.message && ev.message.type === 'text')
+                        ? stripLineNotePrefix(noteText)
+                        : noteText;
+
+                    if (!cleanNoteText) continue;
+
                     const tvPacket = {
                         type: 'message',
                         targetDashboard: targetDash,
                         id: 'line-' + ((ev.message && ev.message.id) || Date.now()),
                         deviceId: 'LINE_BOT',
                         senderName: senderName,
-                        text: noteText,
+                        text: cleanNoteText,
                         timestamp: ev.timestamp ? new Date(ev.timestamp).toISOString() : new Date().toISOString()
                     };
 
