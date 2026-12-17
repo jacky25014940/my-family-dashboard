@@ -28,7 +28,25 @@ const LINE_CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN || "";
 const DEFAULT_LINE_DASHBOARD = process.env.LINE_DEFAULT_DASHBOARD || "demo_tv";
 const LINE_BINDINGS_FILE = path.resolve(__dirname, 'line_bindings.json');
 const lineBindings = new Map(); // routeKey (groupId/roomId/userId) -> { targetDashboard, updatedAt, boundBy }
-const LINE_NOTE_PREFIXES = ['/note'];
+const LINE_NOTE_PREFIXES = ['/tpvnote'];
+function escapeRegex(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildTvMessageRegex(prefixes) {
+    const escapedList = (prefixes || [])
+        .map(function (p) { return escapeRegex(String(p || '').trim()); })
+        .filter(function (p) { return p.length > 0; });
+
+    if (escapedList.length === 0) return null;
+
+    // 依長度由長到短排序，避免較短前綴先匹配
+    escapedList.sort(function (a, b) { return b.length - a.length; });
+
+    return new RegExp('^(?:' + escapedList.join('|') + ')(?:\\s+|$)', 'i');
+}
+
+const TV_MESSAGE_PREFIX_REGEX = buildTvMessageRegex(LINE_NOTE_PREFIXES);
 
 function stripLineNotePrefix(rawText) {
     const text = String(rawText || '').trim();
@@ -1238,12 +1256,14 @@ const server = http.createServer((req, res) => {
                     
                     const src = ev.source || {};
                     const routeKey = src.groupId || src.roomId || src.userId || '';
-                    // 處理文字綁定指令：/bindtv <dashboardId>、/unbindtv、/status
+                    // 處理文字綁定指令：/tpvbd <dashboardId>、/tpvubd、/tpvsts
+                    // 發送訊息到TV指令: /note
                     if (ev.message && ev.message.type === 'text') {
                         const rawText = noteText;
                         const bindMatch = rawText.match(/^\/tpvbd\s+([A-Za-z0-9_-]+)\s*$/i);
                         const isUnbind = /^\/tpvubd\s*$/i.test(rawText);
                         const isStatus = /^\/tpvsts\s*$/i.test(rawText);
+                        const isTVmessage = TV_MESSAGE_PREFIX_REGEX ? TV_MESSAGE_PREFIX_REGEX.test(rawText) : false;
 
                         if (bindMatch) {
                             if (!routeKey) {
@@ -1280,6 +1300,14 @@ const server = http.createServer((req, res) => {
                             replyLineMessage(
                                 ev.replyToken,
                                 `來源 ID：${routeKey || '未知'}\n目前房號：${currentDash}\nTV 連線狀態：${isOnline ? '在線' : '離線'}`
+                            );
+                            continue;
+                        }
+
+                        if (!isTVmessage) {
+                            replyLineMessage(
+                                ev.replyToken,
+                                `傳送訊息範例:\n${LINE_NOTE_PREFIXES[0] || '/tpvnote'} yourMessage`
                             );
                             continue;
                         }
