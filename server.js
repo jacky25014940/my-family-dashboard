@@ -22,6 +22,120 @@ const GOOGLE_REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI || "https://titan-fa
 const GOOGLE_AUTH_TTL_MS = 10 * 60 * 1000; // 10 分鐘逾時
 const pendingGoogleAuthStates = new Map();
 
+// LINE
+const LINE_CHANNEL_SECRET = process.env.LINE_CHANNEL_SECRET || "";
+const LINE_CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN || "";
+const DEFAULT_LINE_DASHBOARD = process.env.LINE_DEFAULT_DASHBOARD || "demo_tv";
+
+// 可選：將 LINE 的 userId / groupId / roomId 對應到特定 TV 房號與顯示名稱
+const LINE_ROUTE_MAP = {
+    // 'Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx': { targetDashboard: 'demo_tv', senderName: 'Jacky (LINE)' },
+    // 'Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx': { targetDashboard: 'demo_tv', senderName: '家庭群組' }
+};
+
+const seenLineEventIds = new Set();
+function isDuplicateLineEvent(eventId) {
+    if (!eventId) return false;
+    if (seenLineEventIds.has(eventId)) return true;
+    seenLineEventIds.add(eventId);
+    if (seenLineEventIds.size > 5000) {
+        const oldestKey = seenLineEventIds.values().next().value;
+        seenLineEventIds.delete(oldestKey);
+    }
+    return false;
+}
+
+function verifyLineSignature(rawBodyBuf, signatureHeader, channelSecret) {
+    if (!channelSecret || !signatureHeader || !Buffer.isBuffer(rawBodyBuf)) {
+        return false;
+    }
+    const expectedBase64 = crypto
+        .createHmac("sha256", channelSecret)
+        .update(rawBodyBuf)
+        .digest("base64");
+
+    const actualBuf = Buffer.from(String(signatureHeader), "utf8");
+    const expectedBuf = Buffer.from(expectedBase64, "utf8");
+    if (actualBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function readRawBodyBuffer(req) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        req.on("data", (chunk) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        req.on("end", () => resolve(Buffer.concat(chunks)));
+        req.on("error", reject);
+    });
+}
+
+function fetchLineDisplayName(userId) {
+    return new Promise((resolve) => {
+        if (!userId || !LINE_CHANNEL_ACCESS_TOKEN) {
+            resolve("LINE 留言");
+            return;
+        }
+        const profileReq = https.request({
+            hostname: "api.line.me",
+            path: `/v2/bot/profile/${encodeURIComponent(userId)}`,
+            method: "GET",
+            headers: {
+                "Authorization": `Bearer ${LINE_CHANNEL_ACCESS_TOKEN}`
+            }
+        }, (profileRes) => {
+            let raw = "";
+            profileRes.on("data", (chunk) => { raw += chunk; });
+            profileRes.on("end", () => {
+                if (profileRes.statusCode !== 200) {
+                    resolve("LINE 留言");
+                    return;
+                }
+                try {
+                    const info = JSON.parse(raw);
+                    resolve(info.displayName || "LINE 留言");
+                } catch (e) {
+                    resolve("LINE 留言");
+                }
+            });
+        });
+        profileReq.on("error", () => resolve("LINE 留言"));
+        profileReq.end();
+    });
+}
+
+function formatLineMessageText(messageObj) {
+    if (!messageObj) return "";
+    if (messageObj.type === "text") return String(messageObj.text || "").trim();
+    if (messageObj.type === "sticker") return "[貼圖]";
+    if (messageObj.type === "image") return "[圖片]";
+    if (messageObj.type === "video") return "[影片]";
+    if (messageObj.type === "audio") return "[語音]";
+    return `[${messageObj.type || "訊息"}]`;
+}
+
+function forwardLineNoteToDashboard(targetDashboard, packet) {
+    const dashKey = String(targetDashboard || DEFAULT_LINE_DASHBOARD).trim();
+    const tvSockets = dashboardRooms.get(dashKey);
+    if (!tvSockets || tvSockets.size === 0) {
+        console.warn(`[LINE Webhook] 目標電視 [${dashKey}] 目前不在線上，訊息未即時推播`);
+        broadcastAdminLog(`[LINE Webhook] 目標電視 [${dashKey}] 未上線，略過即時推播`, dashKey);
+        return false;
+    }
+
+    let sent = 0;
+    for (const tvSock of tvSockets) {
+        if (!tvSock.destroyed) {
+            sendWs(tvSock, packet);
+            sent++;
+        }
+    }
+    console.log(`[LINE Webhook] 已轉發留言至 TV [${dashKey}] (${sent} 條連線): ${packet.senderName} -> ${packet.text}`);
+    broadcastAdminLog(`[LINE Webhook] ${packet.senderName}: ${packet.text}`, dashKey);
+    return sent > 0;
+}
+
 // Uber Fetch
 const UBER_FETCH_S = 5; // 每 5 秒抓取一次 Uber 訂單狀態
 
@@ -1000,6 +1114,66 @@ const server = http.createServer((req, res) => {
         return;
     }
     if (handleSimOrderHttp(req, res, parsedUrl, urlPath)) {
+        return;
+    }
+    if (req.method === 'POST' && urlPath === '/webhook/line') {
+        (async () => {
+            try {
+                const rawBuf = await readRawBodyBuffer(req);
+                const sig = req.headers['x-line-signature'];
+
+                if (!verifyLineSignature(rawBuf, sig, LINE_CHANNEL_SECRET)) {
+                    res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end('Invalid signature');
+                    return;
+                }
+
+                // 驗簽成功後立刻回 200，避免 LINE Webhook 逾時重送
+                res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('OK');
+
+                const bodyObj = JSON.parse(rawBuf.toString('utf8'));
+                const events = Array.isArray(bodyObj && bodyObj.events) ? bodyObj.events : [];
+
+                for (let i = 0; i < events.length; i++) {
+                    const ev = events[i];
+                    if (!ev || ev.type !== 'message') continue;
+
+                    const dedupKey = ev.webhookEventId || (ev.message && ev.message.id) || '';
+                    if (isDuplicateLineEvent(dedupKey)) continue;
+
+                    const noteText = formatLineMessageText(ev.message);
+                    if (!noteText || !noteText.includes("/TpvFamilyAssistant")) continue;
+
+                    const src = ev.source || {};
+                    const routeKey = src.groupId || src.roomId || src.userId || '';
+                    const routeCfg = LINE_ROUTE_MAP[routeKey] || LINE_ROUTE_MAP[src.userId] || null;
+                    const targetDash = (routeCfg && routeCfg.targetDashboard) || DEFAULT_LINE_DASHBOARD;
+
+                    const senderName = (routeCfg && routeCfg.senderName)
+                        ? routeCfg.senderName
+                        : await fetchLineDisplayName(src.userId);
+
+                    const tvPacket = {
+                        type: 'message',
+                        targetDashboard: targetDash,
+                        id: 'line-' + ((ev.message && ev.message.id) || Date.now()),
+                        deviceId: 'LINE_BOT',
+                        senderName: senderName,
+                        text: noteText,
+                        timestamp: ev.timestamp ? new Date(ev.timestamp).toISOString() : new Date().toISOString()
+                    };
+
+                    forwardLineNoteToDashboard(targetDash, tvPacket);
+                }
+            } catch (err) {
+                console.error('[LINE Webhook] 處理例外:', err);
+                if (!res.headersSent) {
+                    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end('Bad Request');
+                }
+            }
+        })();
         return;
     }
     if (urlPath === '/' || urlPath === '/a.html') {
