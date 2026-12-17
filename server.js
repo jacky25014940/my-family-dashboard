@@ -28,7 +28,13 @@ const LINE_CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN || "";
 const DEFAULT_LINE_DASHBOARD = process.env.LINE_DEFAULT_DASHBOARD || "demo_tv";
 const LINE_BINDINGS_FILE = path.resolve(__dirname, 'line_bindings.json');
 const lineBindings = new Map(); // routeKey (groupId/roomId/userId) -> { targetDashboard, updatedAt, boundBy }
-const LINE_NOTE_PREFIXES = ['/tpvnote'];
+const TVNOTE_PREFIXES = ['/tpvnote'];
+// WhatsApp Business Cloud API
+const WA_VERIFY_TOKEN = process.env.WA_VERIFY_TOKEN || "";
+const WA_APP_SECRET = process.env.WA_APP_SECRET || "";
+const WA_ACCESS_TOKEN = process.env.WA_ACCESS_TOKEN || "";
+const WA_PHONE_NUMBER_ID = process.env.WA_PHONE_NUMBER_ID || "";
+
 function escapeRegex(str) {
     return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -46,14 +52,14 @@ function buildTvMessageRegex(prefixes) {
     return new RegExp('^(?:' + escapedList.join('|') + ')(?:\\s+|$)', 'i');
 }
 
-const TV_MESSAGE_PREFIX_REGEX = buildTvMessageRegex(LINE_NOTE_PREFIXES);
+const TV_MESSAGE_PREFIX_REGEX = buildTvMessageRegex(TVNOTE_PREFIXES);
 
 function stripLineNotePrefix(rawText) {
     const text = String(rawText || '').trim();
     if (!text) return '';
 
-    for (let i = 0; i < LINE_NOTE_PREFIXES.length; i++) {
-        const prefix = LINE_NOTE_PREFIXES[i];
+    for (let i = 0; i < TVNOTE_PREFIXES.length; i++) {
+        const prefix = TVNOTE_PREFIXES[i];
         if (!prefix) continue;
 
         // 比對前綴後必須接著空白或字串結尾，避免誤裁像 "/noteabc" 這類詞
@@ -113,6 +119,13 @@ function resolveLineTargetDashboard(src) {
 
     return DEFAULT_LINE_DASHBOARD;
 }
+function resolveWhatsAppTargetDashboard(waId) {
+    const key = waId ? ('wa:' + String(waId).trim()) : '';
+    if (key && lineBindings.has(key) && lineBindings.get(key).targetDashboard) {
+        return lineBindings.get(key).targetDashboard;
+    }
+    return DEFAULT_LINE_DASHBOARD;
+}
 
 function replyLineMessage(replyToken, text) {
     if (!replyToken || !LINE_CHANNEL_ACCESS_TOKEN || !text) return;
@@ -141,17 +154,46 @@ function replyLineMessage(replyToken, text) {
     replyReq.write(bodyStr);
     replyReq.end();
 }
+function sendWhatsAppTextReply(toWaId, text) {
+    if (!toWaId || !WA_ACCESS_TOKEN || !WA_PHONE_NUMBER_ID || !text) return;
 
-const seenLineEventIds = new Set();
-function isDuplicateLineEvent(eventId) {
-    if (!eventId) return false;
-    if (seenLineEventIds.has(eventId)) return true;
-    seenLineEventIds.add(eventId);
-    if (seenLineEventIds.size > 5000) {
-        const oldestKey = seenLineEventIds.values().next().value;
-        seenLineEventIds.delete(oldestKey);
-    }
-    return false;
+    const bodyStr = JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: String(toWaId),
+        type: 'text',
+        text: {
+            preview_url: false,
+            body: String(text).slice(0, 4000)
+        }
+    });
+
+    const reqOptions = {
+        hostname: 'graph.facebook.com',
+        path: `/v21.0/${encodeURIComponent(WA_PHONE_NUMBER_ID)}/messages`,
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Authorization': `Bearer ${WA_ACCESS_TOKEN}`,
+            'Content-Length': Buffer.byteLength(bodyStr)
+        }
+    };
+
+    const waReq = https.request(reqOptions, (waRes) => {
+        let raw = '';
+        waRes.on('data', (chunk) => { raw += chunk; });
+        waRes.on('end', () => {
+            if (waRes.statusCode < 200 || waRes.statusCode >= 300) {
+                console.error('[WhatsApp Reply] 回覆狀態碼異常:', waRes.statusCode, raw);
+            }
+        });
+    });
+
+    waReq.on('error', (err) => {
+        console.error('[WhatsApp Reply] 回覆失敗:', err.message);
+    });
+    waReq.write(bodyStr);
+    waReq.end();
 }
 
 function verifyLineSignature(rawBodyBuf, signatureHeader, channelSecret) {
@@ -167,6 +209,58 @@ function verifyLineSignature(rawBodyBuf, signatureHeader, channelSecret) {
     const expectedBuf = Buffer.from(expectedBase64, "utf8");
     if (actualBuf.length !== expectedBuf.length) return false;
     return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+function verifyWhatsAppSignature(rawBodyBuf, signatureHeader, appSecret) {
+    if (!appSecret || !signatureHeader || !Buffer.isBuffer(rawBodyBuf)) {
+        return false;
+    }
+    const sigStr = String(signatureHeader).trim();
+    if (!sigStr.startsWith('sha256=')) return false;
+
+    const actualHex = sigStr.slice(7).trim();
+    const expectedHex = crypto
+        .createHmac('sha256', appSecret)
+        .update(rawBodyBuf)
+        .digest('hex');
+
+    const actualBuf = Buffer.from(actualHex, 'utf8');
+    const expectedBuf = Buffer.from(expectedHex, 'utf8');
+    if (actualBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function formatLineMessageText(messageObj) {
+    if (!messageObj) return "";
+    if (messageObj.type === "text") return String(messageObj.text || "").trim();
+    if (messageObj.type === "sticker") return "[貼圖]";
+    if (messageObj.type === "image") return "[圖片]";
+    if (messageObj.type === "video") return "[影片]";
+    if (messageObj.type === "audio") return "[語音]";
+    return `[${messageObj.type || "訊息"}]`;
+}
+function formatWhatsAppMessageText(msgObj) {
+    if (!msgObj) return '';
+    if (msgObj.type === 'text' && msgObj.text && msgObj.text.body) {
+        return String(msgObj.text.body).trim();
+    }
+    if (msgObj.type === 'image') return '[圖片]';
+    if (msgObj.type === 'video') return '[影片]';
+    if (msgObj.type === 'audio') return '[語音]';
+    if (msgObj.type === 'sticker') return '[貼圖]';
+    if (msgObj.type === 'document') return '[檔案]';
+    return `[${msgObj.type || '訊息'}]`;
+}
+
+const seenLineEventIds = new Set();
+function isDuplicateLineEvent(eventId) {
+    if (!eventId) return false;
+    if (seenLineEventIds.has(eventId)) return true;
+    seenLineEventIds.add(eventId);
+    if (seenLineEventIds.size > 5000) {
+        const oldestKey = seenLineEventIds.values().next().value;
+        seenLineEventIds.delete(oldestKey);
+    }
+    return false;
 }
 
 function readRawBodyBuffer(req) {
@@ -212,16 +306,6 @@ function fetchLineDisplayName(userId) {
         profileReq.on("error", () => resolve("LINE 留言"));
         profileReq.end();
     });
-}
-
-function formatLineMessageText(messageObj) {
-    if (!messageObj) return "";
-    if (messageObj.type === "text") return String(messageObj.text || "").trim();
-    if (messageObj.type === "sticker") return "[貼圖]";
-    if (messageObj.type === "image") return "[圖片]";
-    if (messageObj.type === "video") return "[影片]";
-    if (messageObj.type === "audio") return "[語音]";
-    return `[${messageObj.type || "訊息"}]`;
 }
 
 function forwardLineNoteToDashboard(targetDashboard, packet) {
@@ -1225,6 +1309,157 @@ const server = http.createServer((req, res) => {
     if (handleSimOrderHttp(req, res, parsedUrl, urlPath)) {
         return;
     }
+    // WhatsApp Cloud API Webhook 驗證 (GET)
+    if (req.method === 'GET' && urlPath === '/webhook/whatsapp') {
+        const mode = parsedUrl.searchParams.get('hub.mode');
+        const verifyToken = parsedUrl.searchParams.get('hub.verify_token');
+        const challenge = parsedUrl.searchParams.get('hub.challenge');
+
+        if (mode === 'subscribe' && WA_VERIFY_TOKEN && verifyToken === WA_VERIFY_TOKEN) {
+            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end(challenge || '');
+        } else {
+            res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Forbidden');
+        }
+        return;
+    }
+
+    // WhatsApp Cloud API Webhook 接收訊息 (POST)
+    if (req.method === 'POST' && urlPath === '/webhook/whatsapp') {
+        (async () => {
+            try {
+                const rawBuf = await readRawBodyBuffer(req);
+                const sig = req.headers['x-hub-signature-256'];
+
+                if (!verifyWhatsAppSignature(rawBuf, sig, WA_APP_SECRET)) {
+                    res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end('Invalid signature');
+                    return;
+                }
+
+                res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('EVENT_RECEIVED');
+
+                const bodyObj = JSON.parse(rawBuf.toString('utf8'));
+                const entries = Array.isArray(bodyObj && bodyObj.entry) ? bodyObj.entry : [];
+
+                for (let eIdx = 0; eIdx < entries.length; eIdx++) {
+                    const entry = entries[eIdx];
+                    const changes = Array.isArray(entry && entry.changes) ? entry.changes : [];
+
+                    for (let cIdx = 0; cIdx < changes.length; cIdx++) {
+                        const value = changes[cIdx] && changes[cIdx].value;
+                        if (!value || !Array.isArray(value.messages)) continue;
+
+                        const contactMap = new Map();
+                        if (Array.isArray(value.contacts)) {
+                            for (let k = 0; k < value.contacts.length; k++) {
+                                const cItem = value.contacts[k];
+                                if (cItem && cItem.wa_id) {
+                                    contactMap.set(String(cItem.wa_id), (cItem.profile && cItem.profile.name) || '');
+                                }
+                            }
+                        }
+
+                        for (let mIdx = 0; mIdx < value.messages.length; mIdx++) {
+                            const msg = value.messages[mIdx];
+                            if (!msg || !msg.from) continue;
+
+                            const dedupKey = msg.id ? ('wa_' + msg.id) : '';
+                            if (isDuplicateLineEvent(dedupKey)) continue;
+
+                            const fromWaId = String(msg.from).trim();
+                            const bindKey = 'wa:' + fromWaId;
+                            const rawText = formatWhatsAppMessageText(msg);
+                            if (!rawText) continue;
+
+                            if (msg.type === 'text') {
+                                const bindMatch = rawText.match(/^\/bindtv\s+([A-Za-z0-9_-]+)\s*$/i);
+                                const isUnbind = /^\/unbindtv\s*$/i.test(rawText);
+                                const isStatus = /^\/(status|binding)\s*$/i.test(rawText);
+                                const isTVmessage = TV_MESSAGE_PREFIX_REGEX ? TV_MESSAGE_PREFIX_REGEX.test(rawText) : false;
+
+                                if (bindMatch) {
+                                    const newDashId = bindMatch[1].trim();
+                                    lineBindings.set(bindKey, {
+                                        targetDashboard: newDashId,
+                                        boundBy: fromWaId,
+                                        updatedAt: new Date().toISOString()
+                                    });
+                                    saveLineBindings();
+                                    console.log(`[WhatsApp 綁定] ${bindKey} -> ${newDashId}`);
+                                    broadcastAdminLog(`[WhatsApp 綁定] 已將來源 [${bindKey}] 綁定至房號 [${newDashId}]`, newDashId);
+                                    sendWhatsAppTextReply(fromWaId, `已綁定至 Dashboard：${newDashId}`);
+                                    continue;
+                                }
+
+                                if (isUnbind) {
+                                    if (lineBindings.has(bindKey)) {
+                                        lineBindings.delete(bindKey);
+                                        saveLineBindings();
+                                    }
+                                    const fallbackDash = resolveWhatsAppTargetDashboard(fromWaId);
+                                    broadcastAdminLog(`[WhatsApp 綁定] 已解除來源 [${bindKey}] 動態綁定，目前預設為 [${fallbackDash}]`, fallbackDash);
+                                    sendWhatsAppTextReply(fromWaId, `已解除動態綁定，目前預設房號為：${fallbackDash}`);
+                                    continue;
+                                }
+
+                                if (isStatus) {
+                                    const currentDash = resolveWhatsAppTargetDashboard(fromWaId);
+                                    const isOnline = dashboardRooms.has(currentDash) && dashboardRooms.get(currentDash).size > 0;
+                                    sendWhatsAppTextReply(
+                                        fromWaId,
+                                        `來源 ID：${bindKey}\n目前房號：${currentDash}\nTV 連線狀態：${isOnline ? '在線' : '離線'}`
+                                    );
+                                    continue;
+                                }
+
+                                if (!isTVmessage) {
+                                    sendWhatsAppTextReply(
+                                        fromWaId,
+                                        `傳送訊息範例:\n${TVNOTE_PREFIXES[0] || '/tpvnote'} yourMessage`
+                                    );
+                                    continue;
+                                }
+                            }
+
+                            const cleanNoteText = (msg.type === 'text')
+                                ? stripLineNotePrefix(rawText)
+                                : rawText;
+
+                            if (!cleanNoteText) continue;
+
+                            const targetDash = resolveWhatsAppTargetDashboard(fromWaId);
+                            const profileName = contactMap.get(fromWaId) || '';
+                            const senderName = profileName ? `${profileName} (WA)` : fromWaId;
+
+                            const tvPacket = {
+                                type: 'message',
+                                targetDashboard: targetDash,
+                                id: 'wa-' + (msg.id || Date.now()),
+                                deviceId: 'WHATSAPP_BOT',
+                                senderName: senderName,
+                                text: cleanNoteText,
+                                timestamp: msg.timestamp
+                                    ? new Date(Number(msg.timestamp) * 1000).toISOString()
+                                    : new Date().toISOString()
+                            };
+
+                            forwardLineNoteToDashboard(targetDash, tvPacket);
+                        }
+                    }
+                }
+            } catch (err) {
+                console.error('[WhatsApp Webhook] 處理例外:', err);
+                if (!res.headersSent) {
+                    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end('Bad Request');
+                }
+            }
+        })();
+        return;
+    }
     if (req.method === 'POST' && urlPath === '/webhook/line') {
         (async () => {
             try {
@@ -1257,7 +1492,7 @@ const server = http.createServer((req, res) => {
                     const src = ev.source || {};
                     const routeKey = src.groupId || src.roomId || src.userId || '';
                     // 處理文字綁定指令：/tpvbd <dashboardId>、/tpvubd、/tpvsts
-                    // 發送訊息到TV指令: /note
+                    // 發送訊息到 TV 前綴：見 TVNOTE_PREFIXES（目前為 /tpvnote）
                     if (ev.message && ev.message.type === 'text') {
                         const rawText = noteText;
                         const bindMatch = rawText.match(/^\/tpvbd\s+([A-Za-z0-9_-]+)\s*$/i);
@@ -1307,7 +1542,7 @@ const server = http.createServer((req, res) => {
                         if (!isTVmessage) {
                             replyLineMessage(
                                 ev.replyToken,
-                                `傳送訊息範例:\n${LINE_NOTE_PREFIXES[0] || '/tpvnote'} yourMessage`
+                                `傳送訊息範例:\n${TVNOTE_PREFIXES[0] || '/tpvnote'} yourMessage`
                             );
                             continue;
                         }
@@ -1344,6 +1579,7 @@ const server = http.createServer((req, res) => {
         })();
         return;
     }
+
     if (urlPath === '/' || urlPath === '/a.html') {
         if (tokenKey !== SECRET_KEY) {
             res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
