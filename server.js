@@ -26,12 +26,84 @@ const pendingGoogleAuthStates = new Map();
 const LINE_CHANNEL_SECRET = process.env.LINE_CHANNEL_SECRET || "";
 const LINE_CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN || "";
 const DEFAULT_LINE_DASHBOARD = process.env.LINE_DEFAULT_DASHBOARD || "demo_tv";
+const LINE_BINDINGS_FILE = path.resolve(__dirname, 'line_bindings.json');
+const lineBindings = new Map(); // routeKey (groupId/roomId/userId) -> { targetDashboard, updatedAt, boundBy }
 
-// 可選：將 LINE 的 userId / groupId / roomId 對應到特定 TV 房號與顯示名稱
-const LINE_ROUTE_MAP = {
-    // 'Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx': { targetDashboard: 'demo_tv', senderName: 'Jacky (LINE)' },
-    // 'Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx': { targetDashboard: 'demo_tv', senderName: '家庭群組' }
-};
+function loadLineBindings() {
+    try {
+        if (!fs.existsSync(LINE_BINDINGS_FILE)) return;
+        const raw = fs.readFileSync(LINE_BINDINGS_FILE, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+            lineBindings.clear();
+            for (const key in parsed) {
+                if (Object.prototype.hasOwnProperty.call(parsed, key) && parsed[key]) {
+                    lineBindings.set(key, parsed[key]);
+                }
+            }
+            console.log(`[LINE 綁定] 已載入 ${lineBindings.size} 筆綁定設定`);
+        }
+    } catch (e) {
+        console.error('[LINE 綁定] 載入 line_bindings.json 失敗:', e.message);
+    }
+}
+
+function saveLineBindings() {
+    try {
+        const obj = {};
+        for (const [key, val] of lineBindings.entries()) {
+            obj[key] = val;
+        }
+        fs.writeFileSync(LINE_BINDINGS_FILE, JSON.stringify(obj, null, 2), 'utf8');
+    } catch (e) {
+        console.error('[LINE 綁定] 儲存 line_bindings.json 失敗:', e.message);
+    }
+}
+
+loadLineBindings();
+
+function resolveLineTargetDashboard(src) {
+    const s = src || {};
+    const roomKey = s.groupId || s.roomId || s.userId || '';
+    const userKey = s.userId || '';
+
+    if (roomKey && lineBindings.has(roomKey) && lineBindings.get(roomKey).targetDashboard) {
+        return lineBindings.get(roomKey).targetDashboard;
+    }
+    if (userKey && lineBindings.has(userKey) && lineBindings.get(userKey).targetDashboard) {
+        return lineBindings.get(userKey).targetDashboard;
+    }
+
+    return DEFAULT_LINE_DASHBOARD;
+}
+
+function replyLineMessage(replyToken, text) {
+    if (!replyToken || !LINE_CHANNEL_ACCESS_TOKEN || !text) return;
+    const bodyStr = JSON.stringify({
+        replyToken: replyToken,
+        messages: [{ type: 'text', text: String(text).slice(0, 2000) }]
+    });
+
+    const reqOptions = {
+        hostname: 'api.line.me',
+        path: '/v2/bot/message/reply',
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Authorization': `Bearer ${LINE_CHANNEL_ACCESS_TOKEN}`,
+            'Content-Length': Buffer.byteLength(bodyStr)
+        }
+    };
+
+    const replyReq = https.request(reqOptions, (replyRes) => {
+        replyRes.on('data', () => {});
+    });
+    replyReq.on('error', (err) => {
+        console.error('[LINE Reply] 回覆失敗:', err.message);
+    });
+    replyReq.write(bodyStr);
+    replyReq.end();
+}
 
 const seenLineEventIds = new Set();
 function isDuplicateLineEvent(eventId) {
@@ -1143,16 +1215,59 @@ const server = http.createServer((req, res) => {
                     if (isDuplicateLineEvent(dedupKey)) continue;
 
                     const noteText = formatLineMessageText(ev.message);
-                    if (!noteText || !noteText.includes("/TpvFamilyAssistant")) continue;
-
+                    if (!noteText) continue; 
+                    
                     const src = ev.source || {};
                     const routeKey = src.groupId || src.roomId || src.userId || '';
-                    const routeCfg = LINE_ROUTE_MAP[routeKey] || LINE_ROUTE_MAP[src.userId] || null;
-                    const targetDash = (routeCfg && routeCfg.targetDashboard) || DEFAULT_LINE_DASHBOARD;
+                    // 處理文字綁定指令：/bindtv <dashboardId>、/unbindtv、/status
+                    if (ev.message && ev.message.type === 'text') {
+                        const rawText = noteText;
+                        const bindMatch = rawText.match(/^\/bindtv\s+([A-Za-z0-9_-]+)\s*$/i);
+                        const isUnbind = /^\/unbindtv\s*$/i.test(rawText);
+                        const isStatus = /^\/(status|binding)\s*$/i.test(rawText);
 
-                    const senderName = (routeCfg && routeCfg.senderName)
-                        ? routeCfg.senderName
-                        : await fetchLineDisplayName(src.userId);
+                        if (bindMatch) {
+                            if (!routeKey) {
+                                replyLineMessage(ev.replyToken, '無法取得目前聊天室或帳號 ID，綁定失敗。');
+                                continue;
+                            }
+                            const newDashId = bindMatch[1].trim();
+                            lineBindings.set(routeKey, {
+                                targetDashboard: newDashId,
+                                boundBy: src.userId || '',
+                                updatedAt: new Date().toISOString()
+                            });
+                            saveLineBindings();
+                            console.log(`[LINE 綁定] ${routeKey} -> ${newDashId}`);
+                            broadcastAdminLog(`[LINE 綁定] 已將來源 [${routeKey}] 綁定至房號 [${newDashId}]`, newDashId);
+                            replyLineMessage(ev.replyToken, `已綁定至 Dashboard：${newDashId}`);
+                            continue;
+                        }
+
+                        if (isUnbind) {
+                            if (routeKey && lineBindings.has(routeKey)) {
+                                lineBindings.delete(routeKey);
+                                saveLineBindings();
+                            }
+                            const fallbackDash = resolveLineTargetDashboard(src);
+                            broadcastAdminLog(`[LINE 綁定] 已解除來源 [${routeKey}] 動態綁定，目前預設為 [${fallbackDash}]`, fallbackDash);
+                            replyLineMessage(ev.replyToken, `已解除動態綁定，目前預設房號為：${fallbackDash}`);
+                            continue;
+                        }
+
+                        if (isStatus) {
+                            const currentDash = resolveLineTargetDashboard(src);
+                            const isOnline = dashboardRooms.has(currentDash) && dashboardRooms.get(currentDash).size > 0;
+                            replyLineMessage(
+                                ev.replyToken,
+                                `來源 ID：${routeKey || '未知'}\n目前房號：${currentDash}\nTV 連線狀態：${isOnline ? '在線' : '離線'}`
+                            );
+                            continue;
+                        }
+                    }
+
+                    const targetDash = resolveLineTargetDashboard(src);
+                    const senderName = await fetchLineDisplayName(src.userId);
 
                     const tvPacket = {
                         type: 'message',
