@@ -34,6 +34,8 @@ const WA_VERIFY_TOKEN = process.env.WA_VERIFY_TOKEN || "";
 const WA_APP_SECRET = process.env.WA_APP_SECRET || "";
 const WA_ACCESS_TOKEN = process.env.WA_ACCESS_TOKEN || "";
 const WA_PHONE_NUMBER_ID = process.env.WA_PHONE_NUMBER_ID || "";
+// wechat
+const WX_TOKEN = process.env.WX_TOKEN || "tpv_wechat_secure_2026";
 
 function escapeRegex(str) {
     return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -227,6 +229,44 @@ function verifyWhatsAppSignature(rawBodyBuf, signatureHeader, appSecret) {
     const expectedBuf = Buffer.from(expectedHex, 'utf8');
     if (actualBuf.length !== expectedBuf.length) return false;
     return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+function verifyWeChatSignature(signature, timestamp, nonce, token) {
+    if (!signature || !timestamp || !nonce || !token) return false;
+    const rawStr = [String(token), String(timestamp), String(nonce)].sort().join('');
+    const expectedHex = crypto.createHash('sha1').update(rawStr, 'utf8').digest('hex');
+
+    const actualBuf = Buffer.from(String(signature).trim().toLowerCase(), 'utf8');
+    const expectedBuf = Buffer.from(expectedHex.toLowerCase(), 'utf8');
+    if (actualBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function extractXmlTag(xmlStr, tagName) {
+    const str = String(xmlStr || '');
+    const cdataRe = new RegExp('<' + tagName + '><!\\[CDATA\\[([\\s\\S]*?)\\]\\]><\\/' + tagName + '>', 'i');
+    const cdataMatch = str.match(cdataRe);
+    if (cdataMatch) return cdataMatch[1].trim();
+
+    const plainRe = new RegExp('<' + tagName + '>([\\s\\S]*?)<\\/' + tagName + '>', 'i');
+    const plainMatch = str.match(plainRe);
+    return plainMatch ? plainMatch[1].trim() : '';
+}
+
+function escapeXmlCdata(text) {
+    return String(text || '').replace(/\]\]>/g, ']]]]><![CDATA[>');
+}
+
+function buildWeChatTextXml(toUserName, fromUserName, content) {
+    const createTime = Math.floor(Date.now() / 1000);
+    return (
+        '<xml>' +
+        '<ToUserName><![CDATA[' + escapeXmlCdata(toUserName) + ']]></ToUserName>' +
+        '<FromUserName><![CDATA[' + escapeXmlCdata(fromUserName) + ']]></FromUserName>' +
+        '<CreateTime>' + createTime + '</CreateTime>' +
+        '<MsgType><![CDATA[text]]></MsgType>' +
+        '<Content><![CDATA[' + escapeXmlCdata(String(content).slice(0, 1500)) + ']]></Content>' +
+        '</xml>'
+    );
 }
 
 function formatLineMessageText(messageObj) {
@@ -1324,7 +1364,188 @@ const server = http.createServer((req, res) => {
         }
         return;
     }
+    // wechat
+    if (req.method === 'GET' && urlPath === '/webhook/wechat') {
+        const signature = parsedUrl.searchParams.get('signature');
+        const timestamp = parsedUrl.searchParams.get('timestamp');
+        const nonce = parsedUrl.searchParams.get('nonce');
+        const echostr = parsedUrl.searchParams.get('echostr');
 
+        if (verifyWeChatSignature(signature, timestamp, nonce, WX_TOKEN)) {
+            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end(echostr || '');
+        } else {
+            res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Forbidden');
+        }
+        return;
+    }
+    // 微信公眾號 Webhook 接收訊息 (POST)
+    if (req.method === 'POST' && urlPath === '/webhook/wechat') {
+        (async () => {
+            try {
+                const signature = parsedUrl.searchParams.get('signature');
+                const timestamp = parsedUrl.searchParams.get('timestamp');
+                const nonce = parsedUrl.searchParams.get('nonce');
+                const rawBuf = await readRawBodyBuffer(req);
+
+                if (!verifyWeChatSignature(signature, timestamp, nonce, WX_TOKEN)) {
+                    res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end('Invalid signature');
+                    return;
+                }
+
+                const xmlStr = rawBuf.toString('utf8');
+                const msgType = extractXmlTag(xmlStr, 'MsgType').toLowerCase();
+                const fromOpenId = extractXmlTag(xmlStr, 'FromUserName');
+                const toDeveloperId = extractXmlTag(xmlStr, 'ToUserName');
+                const msgId = extractXmlTag(xmlStr, 'MsgId');
+                const createTimeSec = Number(extractXmlTag(xmlStr, 'CreateTime'));
+
+                const replyXml = (textContent) => {
+                    res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8' });
+                    res.end(buildWeChatTextXml(fromOpenId, toDeveloperId, textContent));
+                };
+
+                const replySuccessEmpty = () => {
+                    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end('success');
+                };
+
+                if (!fromOpenId) {
+                    replySuccessEmpty();
+                    return;
+                }
+
+                const dedupKey = msgId ? ('wx_' + msgId) : '';
+                if (dedupKey && isDuplicateLineEvent(dedupKey)) {
+                    replySuccessEmpty();
+                    return;
+                }
+
+                if (msgType === 'event') {
+                    const eventName = extractXmlTag(xmlStr, 'Event').toLowerCase();
+                    if (eventName === 'subscribe') {
+                        replyXml(
+                            '歡迎使用 TV Notes 微信推播！\n' +
+                            '1. 綁定房號：/tpvbd <房號>\n' +
+                            '2. 查詢狀態：/tpvsts\n' +
+                            '3. 解除綁定：/tpvubd\n' +
+                            '4. 傳送留言：' + (TVNOTE_PREFIXES[0] || '/tpvnote') + ' 你的訊息'
+                        );
+                        return;
+                    }
+                    replySuccessEmpty();
+                    return;
+                }
+
+                let rawText = '';
+                if (msgType === 'text') {
+                    rawText = extractXmlTag(xmlStr, 'Content');
+                } else if (msgType === 'image') {
+                    rawText = '[圖片]';
+                } else if (msgType === 'voice') {
+                    rawText = '[語音]';
+                } else if (msgType === 'video') {
+                    rawText = '[影片]';
+                } else if (msgType === 'location') {
+                    rawText = '[位置]';
+                } else {
+                    rawText = '[' + (msgType || '訊息') + ']';
+                }
+
+                if (!rawText) {
+                    replySuccessEmpty();
+                    return;
+                }
+
+                const bindKey = 'wx:' + fromOpenId;
+
+                if (msgType === 'text') {
+                    const bindMatch = rawText.match(/^\/tpvbd\s+([A-Za-z0-9_-]+)\s*$/i);
+                    const isUnbind = /^\/tpvubd\s*$/i.test(rawText);
+                    const isStatus = /^\/tpvsts\s*$/i.test(rawText);
+                    const isTVmessage = TV_MESSAGE_PREFIX_REGEX ? TV_MESSAGE_PREFIX_REGEX.test(rawText) : false;
+
+                    if (bindMatch) {
+                        const newDashId = bindMatch[1].trim();
+                        lineBindings.set(bindKey, {
+                            targetDashboard: newDashId,
+                            boundBy: fromOpenId,
+                            updatedAt: new Date().toISOString()
+                        });
+                        saveLineBindings();
+                        console.log('[WeChat 綁定] ' + bindKey + ' -> ' + newDashId);
+                        broadcastAdminLog('[WeChat 綁定] 已將來源 [' + bindKey + '] 綁定至房號 [' + newDashId + ']', newDashId);
+                        replyXml('已綁定至 Dashboard：' + newDashId);
+                        return;
+                    }
+
+                    if (isUnbind) {
+                        if (lineBindings.has(bindKey)) {
+                            lineBindings.delete(bindKey);
+                            saveLineBindings();
+                        }
+                        const fallbackDash = resolveWhatsAppTargetDashboard(fromOpenId);
+                        broadcastAdminLog('[WeChat 綁定] 已解除來源 [' + bindKey + '] 動態綁定，目前預設為 [' + fallbackDash + ']', fallbackDash);
+                        replyXml('已解除動態綁定，目前預設房號為：' + fallbackDash);
+                        return;
+                    }
+
+                    if (isStatus) {
+                        const currentDash = resolveWhatsAppTargetDashboard(fromOpenId);
+                        const isOnline = dashboardRooms.has(currentDash) && dashboardRooms.get(currentDash).size > 0;
+                        replyXml(
+                            '來源 ID：' + bindKey + '\n' +
+                            '目前房號：' + currentDash + '\n' +
+                            'TV 連線狀態：' + (isOnline ? '在線' : '離線')
+                        );
+                        return;
+                    }
+
+                    if (!isTVmessage) {
+                        replyXml(
+                            '傳送訊息範例:\n' +
+                            (TVNOTE_PREFIXES[0] || '/tpvnote') + ' yourMessage'
+                        );
+                        return;
+                    }
+                }
+
+                const cleanNoteText = (msgType === 'text')
+                    ? stripLineNotePrefix(rawText)
+                    : rawText;
+
+                if (!cleanNoteText) {
+                    replySuccessEmpty();
+                    return;
+                }
+
+                const targetDash = resolveWhatsAppTargetDashboard(fromOpenId);
+                const tvPacket = {
+                    type: 'message',
+                    targetDashboard: targetDash,
+                    id: 'wx-' + (msgId || Date.now()),
+                    deviceId: 'WECHAT_BOT',
+                    senderName: '微信留言 (WX)',
+                    text: cleanNoteText,
+                    timestamp: createTimeSec
+                        ? new Date(createTimeSec * 1000).toISOString()
+                        : new Date().toISOString()
+                };
+
+                forwardLineNoteToDashboard(targetDash, tvPacket);
+                replySuccessEmpty();
+            } catch (err) {
+                console.error('[WeChat Webhook] 處理例外:', err);
+                if (!res.headersSent) {
+                    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end('Bad Request');
+                }
+            }
+        })();
+        return;
+    }
     // WhatsApp Cloud API Webhook 接收訊息 (POST)
     if (req.method === 'POST' && urlPath === '/webhook/whatsapp') {
         (async () => {
@@ -1563,7 +1784,7 @@ const server = http.createServer((req, res) => {
                         targetDashboard: targetDash,
                         id: 'line-' + ((ev.message && ev.message.id) || Date.now()),
                         deviceId: 'LINE_BOT',
-                        senderName: senderName,
+                        senderName: `${senderName}(LINE)`,
                         text: cleanNoteText,
                         timestamp: ev.timestamp ? new Date(ev.timestamp).toISOString() : new Date().toISOString()
                     };
