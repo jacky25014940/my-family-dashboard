@@ -128,6 +128,13 @@ function resolveWhatsAppTargetDashboard(waId) {
     }
     return DEFAULT_LINE_DASHBOARD;
 }
+function resolveDashboardByBindingKey(bindingKey) {
+    const key = bindingKey ? String(bindingKey).trim() : '';
+    if (key && lineBindings.has(key) && lineBindings.get(key).targetDashboard) {
+        return lineBindings.get(key).targetDashboard;
+    }
+    return DEFAULT_LINE_DASHBOARD;
+}
 
 function replyLineMessage(replyToken, text) {
     if (!replyToken || !LINE_CHANNEL_ACCESS_TOKEN || !text) return;
@@ -1486,14 +1493,14 @@ const server = http.createServer((req, res) => {
                             lineBindings.delete(bindKey);
                             saveLineBindings();
                         }
-                        const fallbackDash = resolveWhatsAppTargetDashboard(fromOpenId);
+                        const fallbackDash = resolveDashboardByBindingKey(bindKey);
                         broadcastAdminLog('[WeChat 綁定] 已解除來源 [' + bindKey + '] 動態綁定，目前預設為 [' + fallbackDash + ']', fallbackDash);
                         replyXml('已解除動態綁定，目前預設房號為：' + fallbackDash);
                         return;
                     }
 
                     if (isStatus) {
-                        const currentDash = resolveWhatsAppTargetDashboard(fromOpenId);
+                        const currentDash = resolveDashboardByBindingKey(bindKey);
                         const isOnline = dashboardRooms.has(currentDash) && dashboardRooms.get(currentDash).size > 0;
                         replyXml(
                             '來源 ID：' + bindKey + '\n' +
