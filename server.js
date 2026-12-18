@@ -1329,6 +1329,7 @@ const server = http.createServer((req, res) => {
     if (req.method === 'POST' && urlPath === '/webhook/whatsapp') {
         (async () => {
             try {
+                console.log("received whatsapp message");
                 const rawBuf = await readRawBodyBuffer(req);
                 const sig = req.headers['x-hub-signature-256'];
 
