@@ -1528,7 +1528,7 @@ const server = http.createServer((req, res) => {
                     return;
                 }
 
-                const targetDash = resolveWhatsAppTargetDashboard(fromOpenId);
+                const targetDash = resolveDashboardByBindingKey(bindKey);
                 const tvPacket = {
                     type: 'message',
                     targetDashboard: targetDash,
@@ -1628,14 +1628,14 @@ const server = http.createServer((req, res) => {
                                         lineBindings.delete(bindKey);
                                         saveLineBindings();
                                     }
-                                    const fallbackDash = resolveWhatsAppTargetDashboard(fromWaId);
+                                    const fallbackDash = resolveDashboardByBindingKey(bindKey);
                                     broadcastAdminLog(`[WhatsApp 綁定] 已解除來源 [${bindKey}] 動態綁定，目前預設為 [${fallbackDash}]`, fallbackDash);
                                     sendWhatsAppTextReply(fromWaId, `已解除動態綁定，目前預設房號為：${fallbackDash}`);
                                     continue;
                                 }
 
                                 if (isStatus) {
-                                    const currentDash = resolveWhatsAppTargetDashboard(fromWaId);
+                                    const currentDash = resolveDashboardByBindingKey(bindKey);
                                     const isOnline = dashboardRooms.has(currentDash) && dashboardRooms.get(currentDash).size > 0;
                                     sendWhatsAppTextReply(
                                         fromWaId,
@@ -1785,7 +1785,7 @@ const server = http.createServer((req, res) => {
                         : noteText;
 
                     if (!cleanNoteText) continue;
-
+                    const tsMs = Number(ev.timestamp);
                     const tvPacket = {
                         type: 'message',
                         targetDashboard: targetDash,
@@ -1793,7 +1793,7 @@ const server = http.createServer((req, res) => {
                         deviceId: 'LINE_BOT',
                         senderName: `${senderName}(LINE)`,
                         text: cleanNoteText,
-                        timestamp: ev.timestamp ? new Date(ev.timestamp).toISOString() : new Date().toISOString()
+                        timestamp: Number.isFinite(tsMs) && tsMs > 0 ? new Date(tsMs).toISOString() : new Date().toISOString()
                     };
 
                     forwardLineNoteToDashboard(targetDash, tvPacket);
