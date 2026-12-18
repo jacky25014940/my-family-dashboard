@@ -1376,9 +1376,9 @@ const server = http.createServer((req, res) => {
                             if (!rawText) continue;
 
                             if (msg.type === 'text') {
-                                const bindMatch = rawText.match(/^\/bindtv\s+([A-Za-z0-9_-]+)\s*$/i);
-                                const isUnbind = /^\/unbindtv\s*$/i.test(rawText);
-                                const isStatus = /^\/(status|binding)\s*$/i.test(rawText);
+                                const bindMatch = rawText.match(/^\/tpvbd\s+([A-Za-z0-9_-]+)\s*$/i);
+                                const isUnbind = /^\/tpvubd\s*$/i.test(rawText);
+                                const isStatus = /^\/tpvsts\s*$/i.test(rawText);
                                 const isTVmessage = TV_MESSAGE_PREFIX_REGEX ? TV_MESSAGE_PREFIX_REGEX.test(rawText) : false;
 
                                 if (bindMatch) {
