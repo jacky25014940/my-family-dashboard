@@ -1467,17 +1467,17 @@ const server = http.createServer((req, res) => {
                     const isStatus = /^\/tpvsts\s*$/i.test(rawText);
                     const isTVmessage = TV_MESSAGE_PREFIX_REGEX ? TV_MESSAGE_PREFIX_REGEX.test(rawText) : false;
 
-                    if (!customName) {
-                        replyXml(
-                            '請輸入完整綁定指令（需包含房號與稱號），目前尚未綁定：\n' +
-                            '/tpvbd <房號> <稱號>\n' +
-                            '範例：/tpvbd dash-JKY2026MT9620c 爸爸'
-                        );
-                        return;
-                    }
                     if (bindMatch) {
                         const newDashId = bindMatch[1].trim();
                         const customName = bindMatch[2] ? bindMatch[2].trim() : '';
+                        if (!customName) {
+                            replyXml(
+                                '請輸入完整綁定指令（需包含房號與稱號），目前尚未綁定：\n' +
+                                '/tpvbd <房號> <稱號>\n' +
+                                '範例：/tpvbd dash-JKY2026MT9620c 爸爸'
+                            );
+                            return;
+                        }
                         lineBindings.set(bindKey, {
                             targetDashboard: newDashId,
                             boundBy: fromOpenId,
