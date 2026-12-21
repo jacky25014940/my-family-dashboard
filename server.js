@@ -1428,7 +1428,7 @@ const server = http.createServer((req, res) => {
                     if (eventName === 'subscribe') {
                         replyXml(
                             '歡迎使用 TV Notes 微信推播！\n' +
-                            '1. 綁定房號：/tpvbd <房號>\n' +
+                            '1. 綁定房號：/tpvbd <房號> <稱號>\n' +
                             '2. 查詢狀態：/tpvsts\n' +
                             '3. 解除綁定：/tpvubd\n' +
                             '4. 傳送留言：' + (TVNOTE_PREFIXES[0] || '/tpvnote') + ' 你的訊息'
@@ -1467,6 +1467,14 @@ const server = http.createServer((req, res) => {
                     const isStatus = /^\/tpvsts\s*$/i.test(rawText);
                     const isTVmessage = TV_MESSAGE_PREFIX_REGEX ? TV_MESSAGE_PREFIX_REGEX.test(rawText) : false;
 
+                    if (!customName) {
+                        replyXml(
+                            '請輸入完整綁定指令（需包含房號與稱號），目前尚未綁定：\n' +
+                            '/tpvbd <房號> <稱號>\n' +
+                            '範例：/tpvbd dash-JKY2026MT9620c 爸爸'
+                        );
+                        return;
+                    }
                     if (bindMatch) {
                         const newDashId = bindMatch[1].trim();
                         const customName = bindMatch[2] ? bindMatch[2].trim() : '';
