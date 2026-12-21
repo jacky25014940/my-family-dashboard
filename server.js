@@ -121,13 +121,6 @@ function resolveLineTargetDashboard(src) {
 
     return DEFAULT_LINE_DASHBOARD;
 }
-function resolveWhatsAppTargetDashboard(waId) {
-    const key = waId ? ('wa:' + String(waId).trim()) : '';
-    if (key && lineBindings.has(key) && lineBindings.get(key).targetDashboard) {
-        return lineBindings.get(key).targetDashboard;
-    }
-    return DEFAULT_LINE_DASHBOARD;
-}
 function resolveDashboardByBindingKey(bindingKey) {
     const key = bindingKey ? String(bindingKey).trim() : '';
     if (key && lineBindings.has(key) && lineBindings.get(key).targetDashboard) {
@@ -1549,8 +1542,12 @@ const server = http.createServer((req, res) => {
                         : new Date().toISOString()
                 };
 
-                forwardLineNoteToDashboard(targetDash, tvPacket);
-                replySuccessEmpty();
+                const deliveredToTv = forwardLineNoteToDashboard(targetDash, tvPacket);
+                if (!deliveredToTv) {
+                    replyXml(`⚠️ 目標 TV [${targetDash}] 目前不在線上，留言尚未即時顯示在電視上。`);
+                } else {
+                    replySuccessEmpty();
+                }
             } catch (err) {
                 console.error('[WeChat Webhook] 處理例外:', err);
                 if (!res.headersSent) {
@@ -1683,7 +1680,13 @@ const server = http.createServer((req, res) => {
                                     : new Date().toISOString()
                             };
 
-                            forwardLineNoteToDashboard(targetDash, tvPacket);
+                            const deliveredToTv = forwardLineNoteToDashboard(targetDash, tvPacket);
+                            if (!deliveredToTv) {
+                                sendWhatsAppTextReply(
+                                    fromWaId,
+                                    `⚠️ 目標 TV [${targetDash}] 目前不在線上，留言尚未即時顯示在電視上。`
+                                );
+                            }
                         }
                     }
                 }
@@ -1697,6 +1700,7 @@ const server = http.createServer((req, res) => {
         })();
         return;
     }
+    // LINE Webhook接收訊息
     if (req.method === 'POST' && urlPath === '/webhook/line') {
         (async () => {
             try {
@@ -1804,7 +1808,13 @@ const server = http.createServer((req, res) => {
                         timestamp: Number.isFinite(tsMs) && tsMs > 0 ? new Date(tsMs).toISOString() : new Date().toISOString()
                     };
 
-                    forwardLineNoteToDashboard(targetDash, tvPacket);
+                    const deliveredToTv = forwardLineNoteToDashboard(targetDash, tvPacket);
+                    if (!deliveredToTv) {
+                        replyLineMessage(
+                            ev.replyToken,
+                            `⚠️ 目標 TV [${targetDash}] 目前不在線上，留言尚未即時顯示在電視上。`
+                        );
+                    }
                 }
             } catch (err) {
                 console.error('[LINE Webhook] 處理例外:', err);
