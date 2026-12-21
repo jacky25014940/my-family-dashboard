@@ -1,6 +1,6 @@
 console.log("==========================================");
-console.log("   🚀 伺服器已啟動 - 版本: 20261202 10:45  ");
-console.log(" 加入外送訂單機制 + Google Tasks 支援      ");
+console.log("   🚀 伺服器已啟動 - 版本: 20261221        ");
+console.log(" 支援多種(LINE,WhatsApp,Wechat)通訊軟體    ");
 console.log("==========================================");
 
 const http = require('http');
@@ -1469,22 +1469,27 @@ const server = http.createServer((req, res) => {
                 const bindKey = 'wx:' + fromOpenId;
 
                 if (msgType === 'text') {
-                    const bindMatch = rawText.match(/^\/tpvbd\s+([A-Za-z0-9_-]+)\s*$/i);
+                    const bindMatch = rawText.match(/^\/tpvbd\s+([A-Za-z0-9_-]+)(?:\s+(.+))?\s*$/i);
                     const isUnbind = /^\/tpvubd\s*$/i.test(rawText);
                     const isStatus = /^\/tpvsts\s*$/i.test(rawText);
                     const isTVmessage = TV_MESSAGE_PREFIX_REGEX ? TV_MESSAGE_PREFIX_REGEX.test(rawText) : false;
 
                     if (bindMatch) {
                         const newDashId = bindMatch[1].trim();
+                        const customName = bindMatch[2] ? bindMatch[2].trim() : '';
                         lineBindings.set(bindKey, {
                             targetDashboard: newDashId,
                             boundBy: fromOpenId,
+                            senderName: customName,
                             updatedAt: new Date().toISOString()
                         });
                         saveLineBindings();
-                        console.log('[WeChat 綁定] ' + bindKey + ' -> ' + newDashId);
+                        console.log('[WeChat 綁定] ' + bindKey + ' -> ' + newDashId + (customName ? ' (' + customName + ')' : ''));
                         broadcastAdminLog('[WeChat 綁定] 已將來源 [' + bindKey + '] 綁定至房號 [' + newDashId + ']', newDashId);
-                        replyXml('已綁定至 Dashboard：' + newDashId);
+                        replyXml(
+                            '已綁定至 Dashboard：' + newDashId +
+                            (customName ? '\n顯示名稱：' + customName : '')
+                        );
                         return;
                     }
 
@@ -1529,12 +1534,15 @@ const server = http.createServer((req, res) => {
                 }
 
                 const targetDash = resolveDashboardByBindingKey(bindKey);
+                const bindingInfo = lineBindings.get(bindKey);
+                const customName = (bindingInfo && bindingInfo.senderName) ? String(bindingInfo.senderName).trim() : '';
+                const senderName = (customName || '微信留言') + ' (WX)';
                 const tvPacket = {
                     type: 'message',
                     targetDashboard: targetDash,
                     id: 'wx-' + (msgId || Date.now()),
                     deviceId: 'WECHAT_BOT',
-                    senderName: '微信留言 (WX)',
+                    senderName: senderName,
                     text: cleanNoteText,
                     timestamp: createTimeSec
                         ? new Date(createTimeSec * 1000).toISOString()
@@ -1659,7 +1667,7 @@ const server = http.createServer((req, res) => {
 
                             if (!cleanNoteText) continue;
 
-                            const targetDash = resolveWhatsAppTargetDashboard(fromWaId);
+                            const targetDash = resolveDashboardByBindingKey(bindKey);
                             const profileName = contactMap.get(fromWaId) || '';
                             const senderName = profileName ? `${profileName} (WA)` : fromWaId;
 
@@ -1908,6 +1916,23 @@ function saveRoomConfig() {
     }
 }
 loadRoomConfig();
+
+const SOCKET_IDLE_TIMEOUT_MS = 60 * 1000; // 配合 service.js 每 15 秒 ping，逾 60 秒無任何封包視為死連線
+
+setInterval(() => {
+    const now = Date.now();
+    for (const [dashId, sockets] of dashboardRooms.entries()) {
+        for (const s of sockets) {
+            if (!s || s.destroyed) continue;
+            const lastSeen = s.lastSeenAt || 0;
+            if (lastSeen > 0 && (now - lastSeen) > SOCKET_IDLE_TIMEOUT_MS) {
+                console.warn(`[WS 心跳逾時] [${dashId}] (${s.connId || 'unknown'}) 超過 ${SOCKET_IDLE_TIMEOUT_MS / 1000} 秒無回應，清理連線`);
+                broadcastAdminLog(`[WS 心跳逾時] (${s.connId || 'unknown'}) 逾時清理`, dashId);
+                s.destroy();
+            }
+        }
+    }
+}, 15000);
 
 let lastRoomConfigMtime = 0;
 setInterval(() => {
@@ -2473,6 +2498,8 @@ server.on('upgrade', (req, socket, head) => {
     const acceptKey = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
 
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + acceptKey + '\r\n\r\n');
+    socket.connId = 'ws_' + crypto.randomBytes(4).toString('hex');
+    socket.lastSeenAt = Date.now();
 
     let currentClientType = null;
     let currentDashboardId = null;
@@ -2481,6 +2508,7 @@ server.on('upgrade', (req, socket, head) => {
 
     socket.on('data', (buffer) => {
         try {
+            socket.lastSeenAt = Date.now();
             let opcode = buffer[0] & 0x0f;
             if (opcode === 0x8) { socket.end(); return; }
             if (opcode !== 0x1) return;
@@ -2499,7 +2527,6 @@ server.on('upgrade', (req, socket, head) => {
             if (mask) { for (let i = 0; i < payload.length; i++) payload[i] ^= masks[i % 4]; }
 
             const data = JSON.parse(payload.toString('utf8'));
-
             // 1. 管理端註冊
             if (data.type === 'register_admin') {
                 if (data.key !== ADMIN_SECRET_KEY) {
@@ -2517,11 +2544,19 @@ server.on('upgrade', (req, socket, head) => {
             if (data.type === 'register_dashboard') {
                 currentDashboardId = data.dashboardId || 'demo_tv';
                 currentClientType = 'dashboard';
-
+                socket.dashboardId = currentDashboardId;
+                socket.lastSeenAt = Date.now();
+    
                 if (!dashboardRooms.has(currentDashboardId)) {
                     dashboardRooms.set(currentDashboardId, new Set());
                 }
-                dashboardRooms.get(currentDashboardId).add(socket);
+                const roomSockets = dashboardRooms.get(currentDashboardId);
+                for (const s of roomSockets) {
+                    if (!s || s.destroyed || s.closed || (s !== socket && !s.writable)) {
+                        roomSockets.delete(s);
+                    }
+                }
+                roomSockets.add(socket);
                 console.log(`📺[TV] [${currentDashboardId}] 註冊成功上線`);
                 broadcastAdminLog(`📺[TV] [${currentDashboardId}] 註冊成功上線`);
                 sendWs(socket, { type: 'registered_dashboard_success', dashboardId: currentDashboardId });
@@ -2986,6 +3021,7 @@ server.on('upgrade', (req, socket, head) => {
 
             // 18. Ping 測試
             if (data.type === 'ping') {
+                socket.lastSeenAt = Date.now();
                 sendWs(socket, { type: 'pong' });
                 return;
             }
