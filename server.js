@@ -333,7 +333,7 @@ function fetchLineDisplayName(userId) {
             profileRes.on("data", (chunk) => { raw += chunk; });
             profileRes.on("end", () => {
                 if (profileRes.statusCode !== 200) {
-                    console.log(`statusCode ${profileRes.statusCode}`);
+                    console.warn(`[LINE Profile] 取得顯示名稱失敗 (userId: ${userId}, status: ${profileRes.statusCode})`, raw);
                     resolve("LINE 留言");
                     return;
                 }
