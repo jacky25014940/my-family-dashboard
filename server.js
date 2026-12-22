@@ -317,6 +317,7 @@ function readRawBodyBuffer(req) {
 function fetchLineDisplayName(userId) {
     return new Promise((resolve) => {
         if (!userId || !LINE_CHANNEL_ACCESS_TOKEN) {
+            console.log(`userId ${userId}`);
             resolve("LINE 留言");
             return;
         }
@@ -332,18 +333,24 @@ function fetchLineDisplayName(userId) {
             profileRes.on("data", (chunk) => { raw += chunk; });
             profileRes.on("end", () => {
                 if (profileRes.statusCode !== 200) {
+                    console.log(`statusCode ${profileRes.statusCode}`);
                     resolve("LINE 留言");
                     return;
                 }
                 try {
                     const info = JSON.parse(raw);
+                    console.log(`displayName ${info.displayName}`);
                     resolve(info.displayName || "LINE 留言");
                 } catch (e) {
+                    console.log(`error ${e}`)
                     resolve("LINE 留言");
                 }
             });
         });
-        profileReq.on("error", () => resolve("LINE 留言"));
+        profileReq.on("error", () => {
+            console.log(`profileReq error`);
+            resolve("LINE 留言");
+        });
         profileReq.end();
     });
 }
