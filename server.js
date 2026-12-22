@@ -334,7 +334,9 @@ function fetchLineDisplayName(userId) {
             profileRes.on("end", () => {
                 if (profileRes.statusCode !== 200) {
                     console.warn(`[LINE Profile] 取得顯示名稱失敗 (userId: ${userId}, status: ${profileRes.statusCode})`, raw);
-                    resolve(`(${userId} || 'LINE').slice(-4)}"} 留言`);
+                    const tail = String(userId || '').slice(-4);
+                    const sender = tail ? `(${tail}) 留言` : 'LINE 留言';
+                    resolve(sender);
                     return;
                 }
                 try {
